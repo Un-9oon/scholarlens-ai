@@ -1,10 +1,32 @@
 # 🔬 ScholarLens AI
 ### Multi-Document Self-Reflective Hybrid RAG with Evidence Provenance, RAGAS Auditing & Neural Model Training
 
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Streamlit](https://img.shields.io/badge/UI-Streamlit%201.67-FF4B4B.svg?logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![Hardware](https://img.shields.io/badge/Inference-CUDA%20%7C%20Apple%20MPS%20%7C%20CPU-purple.svg)](https://pytorch.org/)
+[![Precision@1](https://img.shields.io/badge/Retrieval%20P%401-100%25-success.svg)](#4-empirical-benchmark--evaluation-suite)
+[![Safety Guardrail](https://img.shields.io/badge/Hallucination%20Guard-100%25%20Deterministic-emerald.svg)](#3-grounded-self-reflective-guardrail)
+
 > **Academic Standing:** Final-Year Capstone Project / B.Tech / BS / M.Sc Major Project  
 > **Specialization:** Natural Language Processing (NLP), Information Retrieval, Generative AI  
-> **Inference Engine:** 100% Local Offline (NVIDIA CUDA / Multi-threaded CPU Auto-Detection) + Cloud Fallback  
+> **Inference Engine:** 100% Local Offline (NVIDIA CUDA / Apple MPS / Multi-threaded CPU Auto-Detection) + Cloud Fallback  
 > **Data Privacy:** 100% on-premise execution, zero data leakage, enterprise-grade document confidentiality.
+
+---
+
+## 💡 System Comparison Matrix
+
+| Feature Dimension | Traditional "Chat-with-PDF" Tutorials | ScholarLens AI (Final-Year Capstone) |
+|---|---|---|
+| **Retrieval Architecture** | Pure Dense Vector Bi-Encoder | **Hybrid RRF (Dense Vector + Content BM25, $k=60$)** |
+| **Alphanumerics & Formulas** | ❌ Prone to Lexical Blindness | **✅ Exact Keyword & Term Preservation** |
+| **Stopword Handling** | ❌ High False-Positive BM25 Matches | **✅ Content-Token Filtering & Monotonic RRF** |
+| **Out-of-Domain Safety** | ❌ Hallucinates or Confabulates | **✅ Triple-Condition Self-Reflective Guardrail** |
+| **Evidence Attribution** | ❌ Generic document or missing | **✅ Canonical Document Name + Exact Page Lineage** |
+| **Model Customization** | ❌ Zero model training (frozen weights) | **✅ Contrastive Fine-Tuning Module (`train_model.py`)** |
+| **Evaluation Telemetry** | ❌ No formal quantitative metrics | **✅ Automated RAGAS Suite + 300-DPI Publication Charts** |
+| **Privacy & Cost** | ❌ Dependent on paid cloud APIs | **✅ 100% Local Offline Zero-Egress Execution** |
 
 ---
 
