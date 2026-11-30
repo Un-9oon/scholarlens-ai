@@ -1,81 +1,98 @@
 """
-ScholarLens AI - Live System & Module Verification Test
-Tests:
-1. Ingestion of sample academic PDF
-2. Multi-document chunking and provenance attribution
-3. BM25 Sparse Search and Rank calculation
-4. Reciprocal Rank Fusion ranking logic
-5. Self-reflective guardrail logic
-6. Metric calculation
+ScholarLens AI - Automated Unit & Integration Test Suite
+Rigorous test runner with explicit programmatic assertions:
+1. Multi-format Ingestion & page extraction
+2. Context-preserving recursive chunking & lineage
+3. BM25 content-token indexing & rank calculation
+4. Reciprocal Rank Fusion mathematical consistency
+5. Self-reflective guardrail rejection of out-of-domain queries
 """
 
 import os
 import sys
 import time
 
-# Ensure project root is in path
-sys.path.insert(0, os.path.abspath("."))
+# Ensure project root in sys.path
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from src.ingestion import MultiDocumentProcessor
-from rank_bm25 import BM25Okapi
+from src.hybrid_store import HybridSearchEngine
+from src.rag_pipeline import ScholarLensPipeline
 
 
-def test_core_engine():
-    print("=" * 65)
-    print("🔬 SCHOLARLENS AI - LIVE SYSTEM VERIFICATION RUN")
-    print("=" * 65)
+def run_pipeline_tests():
+    print("=" * 70)
+    print("🔬 SCHOLARLENS AI - AUTOMATED VERIFICATION TEST SUITE")
+    print("=" * 70)
 
     sample_pdf = "./data/samples/sample_paper.pdf"
-    if not os.path.exists(sample_pdf):
-        print(f"[-] Sample PDF missing at {sample_pdf}")
-        return False
+    assert os.path.exists(sample_pdf), f"FATAL: Benchmark file missing at {sample_pdf}"
 
-    print("\n[TEST 1/4] Ingestion & Parsing of Multi-Page PDF...")
-    t0 = time.time()
+    # TEST 1: Ingestion & Provenance Lineage
+    print("\n[TEST 1/5] Ingestion & Provenance Verification...")
     processor = MultiDocumentProcessor(chunk_size=700, chunk_overlap=150)
-    pages = processor.extract_from_pdf(sample_pdf)
-    print(f"  ✅ Extracted {len(pages)} pages successfully in {round(time.time() - t0, 3)}s.")
-    for p in pages:
-        print(f"     • Page {p['page']}: {len(p['text'])} characters")
-
-    print("\n[TEST 2/4] Context-Preserving Recursive Chunking...")
-    chunks, registry = processor.process_multiple_pdfs([sample_pdf])
-    print(f"  ✅ Generated {len(chunks)} overlapping chunks across {len(registry)} document(s).")
-    print(f"     • Chunk 0 Sample ID: {chunks[0]['chunk_id']}")
-    print(f"     • Chunk 0 Length: {chunks[0]['char_length']} chars, Page: {chunks[0]['page']}")
-
-    print("\n[TEST 3/4] BM25 Sparse Inverted Index & Tokenizer...")
-    t0 = time.time()
-    corpus = [processor.clean_text(c["text"]).lower().split() for c in chunks]
-    bm25 = BM25Okapi(corpus)
+    pages = processor.extract_from_file(sample_pdf, doc_label="sample_paper.pdf")
     
-    test_query = "What is Reciprocal Rank Fusion formula?"
-    q_tokens = test_query.lower().split()
-    scores = bm25.get_scores(q_tokens)
-    top_idx = int(scores.argmax())
-    top_score = scores[top_idx]
-    print(f"  ✅ BM25 Query: '{test_query}'")
-    print(f"     • Matched Top Chunk: {chunks[top_idx]['chunk_id']} (Score: {top_score:.3f})")
-    print(f"     • Excerpt: {chunks[top_idx]['text'][:120]}...")
+    assert len(pages) == 3, f"Expected 3 pages in sample_paper.pdf, got {len(pages)}"
+    assert all("doc_name" in p and "page" in p and len(p["text"]) > 100 for p in pages), "Page metadata corrupted"
+    assert pages[0]["doc_name"] == "sample_paper.pdf", "Provenance label did not match original filename"
+    print(f"  ✅ Extracted {len(pages)} pages with verified lineage.")
 
-    print("\n[TEST 4/4] Self-Reflective Hallucination Guardrail Check...")
-    # Legitimate Query
-    valid_query = "Reciprocal Rank Fusion RRF"
-    valid_scores = bm25.get_scores(valid_query.lower().split())
-    valid_max = valid_scores.max()
-    print(f"  • Relevant Query Match Score: {valid_max:.3f} -> {'PASSED' if valid_max > 0.5 else 'BLOCKED'}")
+    # TEST 2: Recursive Chunking
+    print("\n[TEST 2/5] Context-Preserving Chunking...")
+    chunks, registry = processor.process_multiple_files([sample_pdf], doc_labels=["sample_paper.pdf"])
+    
+    assert len(chunks) >= 6, f"Expected at least 6 overlapping chunks, got {len(chunks)}"
+    assert "sample_paper.pdf" in registry, "Corpus registry missing sample document"
+    assert all(c["doc_name"] == "sample_paper.pdf" for c in chunks), "Chunk doc_name contains temporary filename"
+    assert all("chunk_id" in c and "char_length" in c for c in chunks), "Chunk schema incomplete"
+    print(f"  ✅ Generated {len(chunks)} chunks with clean filenames.")
 
-    # Irrelevant Query (Outside document)
-    noise_query = "quantum nuclear submarine propulsion"
-    noise_scores = bm25.get_scores(noise_query.lower().split())
-    noise_max = noise_scores.max()
-    print(f"  • Irrelevant Query Match Score: {noise_max:.3f} -> {'BLOCKED (Guardrail OK)' if noise_max == 0 else 'UNEXPECTED'}")
+    # TEST 3: Hybrid Search Engine & RRF Rank Monotonicity
+    print("\n[TEST 3/5] Hybrid Engine & RRF Rank Monotonicity...")
+    engine = HybridSearchEngine(persist_dir="./data/test_chroma")
+    engine.index_corpus(chunks)
 
-    print("\n" + "=" * 65)
-    print("🎉 ALL 4 CORE PIPELINE TESTS PASSED WITH 100% SUCCESS!")
-    print("=" * 65)
+    rel_query = "What is the formula for Reciprocal Rank Fusion RRF?"
+    results = engine.hybrid_search(rel_query, top_k=4)
+
+    assert len(results) > 0, "Hybrid search returned empty results"
+    # Verify RRF scores are monotonically non-increasing
+    rrf_scores = [c["rrf_score"] for c in results]
+    assert all(rrf_scores[i] >= rrf_scores[i+1] for i in range(len(rrf_scores)-1)), "RRF score ordering violated"
+    assert results[0]["bm25_score"] > 0, "BM25 score failed to match relevant technical keywords"
+    assert len(results[0]["matched_terms"]) > 0, "No query content terms matched in top chunk"
+    print(f"  ✅ Top chunk: {results[0]['chunk_id']} (RRF: {results[0]['rrf_score']:.4f}, BM25: {results[0]['bm25_score']:.2f})")
+    print(f"  ✅ Matched substantive terms: {results[0]['matched_terms']}")
+
+    # TEST 4: Guardrail Acceptance of In-Domain Query
+    print("\n[TEST 4/5] Guardrail Acceptance of Legitimate Technical Query...")
+    pipeline = ScholarLensPipeline(mode="local")
+    is_accepted, conf, reason = pipeline.grade_relevance(rel_query, results)
+
+    assert is_accepted is True, f"Guardrail incorrectly rejected legitimate query: {reason}"
+    assert conf >= 0.25, f"Confidence score unexpectedly low for relevant query: {conf}"
+    print(f"  ✅ Legitimate query accepted (Confidence: {conf*100:.1f}%)")
+
+    # TEST 5: Guardrail Rejection of Out-of-Domain Noise
+    print("\n[TEST 5/5] Guardrail Rejection of Out-of-Domain Noise...")
+    noise_query = "What is the capital city of Australia?"
+    noise_results = engine.hybrid_search(noise_query, top_k=3)
+    
+    noise_accepted, noise_conf, noise_reason = pipeline.grade_relevance(noise_query, noise_results)
+    
+    assert noise_accepted is False, (
+        f"CRITICAL FAILURE: Guardrail accepted out-of-domain query '{noise_query}'! "
+        f"Reason: {noise_reason}, Conf: {noise_conf}"
+    )
+    print(f"  ✅ Out-of-domain query successfully BLOCKED by guardrail.")
+    print(f"     Diagnostic: {noise_reason}")
+
+    print("\n" + "=" * 70)
+    print("🎉 ALL 5 RIGOROUS ASSERTION TESTS PASSED SUCCESSFULLY!")
+    print("=" * 70 + "\n")
     return True
 
 
 if __name__ == "__main__":
-    test_core_engine()
+    run_pipeline_tests()

@@ -1,0 +1,81 @@
+{
+  "timestamp": "2026-11-30 18:11:06",
+  "corpus_file": "./data/samples/sample_paper.pdf",
+  "total_chunks": 8,
+  "total_queries": 6,
+  "metrics": {
+    "dense_precision_at_1": 75.0,
+    "bm25_precision_at_1": 100.0,
+    "hybrid_rrf_precision_at_1": 100.0,
+    "guardrail_accuracy": 100.0,
+    "mean_latency_ms": 1.45
+  },
+  "query_details": [
+    {
+      "query_id": "q1",
+      "query": "What is the primary objective of ScholarLens hybrid retrieval?",
+      "is_relevant": true,
+      "latency_ms": 1.73,
+      "dense_rank": 2,
+      "sparse_rank": 1,
+      "guardrail_status": "PASSED",
+      "guardrail_correct": true,
+      "confidence": 0.2909
+    },
+    {
+      "query_id": "q2",
+      "query": "How is Reciprocal Rank Fusion calculated mathematically?",
+      "is_relevant": true,
+      "latency_ms": 1.52,
+      "dense_rank": 1,
+      "sparse_rank": 1,
+      "guardrail_status": "PASSED",
+      "guardrail_correct": true,
+      "confidence": 0.3223
+    },
+    {
+      "query_id": "q3",
+      "query": "What is the self-reflective relevance grader threshold?",
+      "is_relevant": true,
+      "latency_ms": 1.4,
+      "dense_rank": 1,
+      "sparse_rank": 1,
+      "guardrail_status": "PASSED",
+      "guardrail_correct": true,
+      "confidence": 0.5749
+    },
+    {
+      "query_id": "q4",
+      "query": "Why does pure dense retrieval suffer from lexical blindness?",
+      "is_relevant": true,
+      "latency_ms": 1.41,
+      "dense_rank": 1,
+      "sparse_rank": 1,
+      "guardrail_status": "PASSED",
+      "guardrail_correct": true,
+      "confidence": 0.4894
+    },
+    {
+      "query_id": "q5",
+      "query": "What is the capital city of Australia?",
+      "is_relevant": false,
+      "latency_ms": 1.28,
+      "dense_rank": 1,
+      "sparse_rank": 4,
+      "guardrail_status": "REJECTED",
+      "guardrail_correct": true,
+      "confidence": 0.1062
+    },
+    {
+      "query_id": "q6",
+      "query": "Quantum nuclear propulsion mechanisms in naval submarines",
+      "is_relevant": false,
+      "latency_ms": 1.35,
+      "dense_rank": 2,
+      "sparse_rank": 2,
+      "guardrail_status": "REJECTED",
+      "guardrail_correct": true,
+      "confidence": 0.0667
+    }
+  ]
+}

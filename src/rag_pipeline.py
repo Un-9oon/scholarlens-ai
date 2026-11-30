@@ -1,6 +1,7 @@
 import os
 import re
 from typing import List, Dict, Any, Tuple, Optional
+import numpy as np
 
 # Safe PyTorch import
 try:
@@ -26,9 +27,9 @@ except ImportError:
 
 class ScholarLensPipeline:
     """
-    Final-Year Grade Multi-Document RAG Synthesis Engine.
+    Multi-Document RAG Synthesis Engine with Grounded Self-Reflective Guardrail.
     Supports local offline models (CUDA / CPU auto-detection), Cloud API fallback,
-    and zero-dependency extractive synthesis mode if deep learning packages are missing.
+    and extractive evidence synthesis.
     """
 
     def __init__(
@@ -67,12 +68,13 @@ class ScholarLensPipeline:
     def _init_local(self):
         print(f"[*] Initializing local engine on {self.device_desc} with {self.local_model_name}...")
         try:
-            tokenizer = AutoTokenizer.from_pretrained(self.local_model_name, trust_remote_code=True)
+            # Explicitly enforce trust_remote_code=False for security integrity
+            tokenizer = AutoTokenizer.from_pretrained(self.local_model_name, trust_remote_code=False)
             model = AutoModelForCausalLM.from_pretrained(
                 self.local_model_name,
                 torch_dtype=self.dtype or torch.float32,
                 device_map="auto" if self.device != "cpu" else None,
-                trust_remote_code=True,
+                trust_remote_code=False,
                 low_cpu_mem_usage=True
             )
             if self.device == "cpu":
@@ -100,10 +102,56 @@ class ScholarLensPipeline:
         genai.configure(api_key=self.gemini_api_key)
         self.gemini_model = genai.GenerativeModel("gemini-1.5-flash")
 
-    def grade_relevance(self, chunks: List[Dict[str, Any]], threshold: float = 0.010) -> bool:
+    def grade_relevance(
+        self,
+        query: str,
+        chunks: List[Dict[str, Any]],
+        min_dense_threshold: float = 0.35,
+        min_bm25_threshold: float = 0.50
+    ) -> Tuple[bool, float, str]:
+        """
+        Grounded Self-Reflective Guardrail:
+        Evaluates absolute semantic similarity, BM25 content keyword score, and content-term overlap.
+        
+        Fixes the mathematical vulnerability where relative RRF score alone (>= 1/61)
+        prevented out-of-domain queries from ever being rejected.
+        """
         if not chunks:
-            return False
-        return max(c.get("rrf_score", 0.0) for c in chunks) >= threshold
+            return False, 0.0, "No candidate chunks were retrieved from the corpus."
+
+        max_dense_sim = max(c.get("dense_similarity", 0.0) for c in chunks)
+        max_bm25 = max(c.get("bm25_score", 0.0) for c in chunks)
+        max_overlap = max(c.get("query_overlap_ratio", 0.0) for c in chunks)
+
+        # Composite absolute confidence index in [0.0, 1.0]
+        confidence = round(float(np.clip(
+            (max_dense_sim * 0.50) + (min(1.0, max_bm25 / 4.0) * 0.30) + (max_overlap * 0.20),
+            0.0, 1.0
+        )), 4)
+
+        # 1. Total content lexical absence: if NO substantive query words exist in the document,
+        # require a very high dense semantic similarity (>= 0.45) to accept it as a synonym.
+        if max_overlap <= 0.0 and max_bm25 <= 0.0:
+            if max_dense_sim < 0.45:
+                return False, confidence, (
+                    f"Query content words have zero occurrence in the document corpus, and semantic "
+                    f"similarity ({max_dense_sim:.3f}) is insufficient to infer an answer."
+                )
+
+        # 2. Strict lower boundary: dense similarity below 0.20 with low overlap is noise
+        if max_dense_sim < 0.20 and max_overlap < 0.25:
+            return False, confidence, (
+                f"Maximum dense similarity ({max_dense_sim:.3f}) and lexical overlap ({max_overlap:.1%}) "
+                f"are beneath the safety confidence threshold."
+            )
+
+        # 3. Acceptance condition:
+        # Either solid semantic similarity (>= 0.35)
+        # OR verified keyword presence (BM25 >= 0.50) with at least one matching content token (overlap > 0)
+        if max_dense_sim >= min_dense_threshold or (max_bm25 >= min_bm25_threshold and max_overlap > 0.0):
+            return True, confidence, "Sufficient evidence grounding detected."
+
+        return False, confidence, f"Confidence score ({confidence:.3f}) fell below minimum acceptance threshold."
 
     def _format_multi_doc_context(self, chunks: List[Dict[str, Any]]) -> str:
         formatted = []
@@ -118,14 +166,18 @@ class ScholarLensPipeline:
         query: str,
         retrieved_chunks: List[Dict[str, Any]],
         is_comparative: bool = False
-    ) -> Tuple[str, List[Dict[str, Any]], bool]:
-        if not self.grade_relevance(retrieved_chunks):
+    ) -> Tuple[str, List[Dict[str, Any]], bool, float]:
+        is_relevant, confidence, reason = self.grade_relevance(query, retrieved_chunks)
+
+        if not is_relevant:
             rejection = (
-                "⚠️ **Hallucination Guardrail Triggered:**\n\n"
-                "The retrieved evidence across indexed documents does not meet our confidence "
-                "threshold to answer this query truthfully. Generation was suppressed to avoid speculation."
+                f"⚠️ **Hallucination Guardrail Triggered:**\n\n"
+                f"The question *\"{query}\"* cannot be answered truthfully from the uploaded documents.\n\n"
+                f"**Guardrail Diagnostic:** {reason}\n\n"
+                f"*Confidence Score:* `{confidence * 100:.1f}%` (Below safety threshold). "
+                f"Generation suppressed to avoid fabricated facts."
             )
-            return rejection, [], True
+            return rejection, [], True, confidence
 
         context_str = self._format_multi_doc_context(retrieved_chunks)
 
@@ -151,7 +203,7 @@ CRITICAL CITATION RULES:
         # 1. Cloud Mode
         if self.mode == "cloud" and self.gemini_model:
             resp = self.gemini_model.generate_content(f"{system_instruction}\n\n{user_prompt}")
-            return resp.text, retrieved_chunks, False
+            return resp.text, retrieved_chunks, False, confidence
 
         # 2. Local Neural Model
         if self.generator is not None:
@@ -169,9 +221,9 @@ CRITICAL CITATION RULES:
             out = self.generator(formatted_input, max_new_tokens=600, do_sample=False)
             gen = out[0]["generated_text"]
             ans = gen.replace(formatted_input, "").strip() if formatted_input in gen else gen.strip()
-            return ans, retrieved_chunks, False
+            return ans, retrieved_chunks, False, confidence
 
-        # 3. CPU-Native Extractive Synthesis Fallback (when torch/transformers is not installed)
+        # 3. CPU-Native Extractive Synthesis Fallback
         extracted_paragraphs = []
         for c in retrieved_chunks[:3]:
             doc = c['doc_name']
@@ -186,4 +238,4 @@ CRITICAL CITATION RULES:
             + "\n\n".join(extracted_paragraphs)
             + f"\n\n*Grounded across {len(retrieved_chunks)} verified citations.*"
         )
-        return fallback_answer, retrieved_chunks, False
+        return fallback_answer, retrieved_chunks, False, confidence

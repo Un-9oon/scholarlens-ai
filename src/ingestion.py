@@ -93,8 +93,7 @@ class MultiDocumentProcessor:
             return self.extract_from_text(file_path, doc_label)
 
     def extract_from_pdf(self, file_path: str, doc_label: Optional[str] = None) -> List[Dict[str, Any]]:
-        filename = os.path.basename(file_path)
-        label = doc_label or filename
+        label = doc_label or os.path.basename(file_path)
         pages: List[Dict[str, Any]] = []
 
         try:
@@ -104,7 +103,7 @@ class MultiDocumentProcessor:
                     clean = self.clean_text(raw)
                     if clean:
                         pages.append({
-                            "doc_name": filename,
+                            "doc_name": label,
                             "doc_label": label,
                             "page": idx + 1,
                             "text": clean,
@@ -118,7 +117,7 @@ class MultiDocumentProcessor:
                 clean = self.clean_text(raw)
                 if clean:
                     pages.append({
-                        "doc_name": filename,
+                        "doc_name": label,
                         "doc_label": label,
                         "page": idx + 1,
                         "text": clean,
@@ -127,12 +126,11 @@ class MultiDocumentProcessor:
         return pages
 
     def extract_from_docx(self, file_path: str, doc_label: Optional[str] = None) -> List[Dict[str, Any]]:
-        filename = os.path.basename(file_path)
-        label = doc_label or filename
+        label = doc_label or os.path.basename(file_path)
         pages: List[Dict[str, Any]] = []
 
         if not HAS_DOCX:
-            return self.extract_from_text(file_path, doc_label)
+            return self.extract_from_text(file_path, doc_label=label)
 
         doc = DocxDocument(file_path)
         full_text = []
@@ -141,14 +139,13 @@ class MultiDocumentProcessor:
                 full_text.append(para.text.strip())
 
         joined = "\n\n".join(full_text)
-        # Approximate 500 words per page
         words = joined.split()
         page_size = 500
         for i in range(0, max(1, len(words)), page_size):
             chunk_words = words[i:i + page_size]
             clean = " ".join(chunk_words)
             pages.append({
-                "doc_name": filename,
+                "doc_name": label,
                 "doc_label": label,
                 "page": (i // page_size) + 1,
                 "text": clean,
@@ -157,15 +154,13 @@ class MultiDocumentProcessor:
         return pages
 
     def extract_from_text(self, file_path: str, doc_label: Optional[str] = None) -> List[Dict[str, Any]]:
-        filename = os.path.basename(file_path)
-        label = doc_label or filename
+        label = doc_label or os.path.basename(file_path)
         pages: List[Dict[str, Any]] = []
 
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
 
         clean = self.clean_text(content)
-        # Chunk into pseudo-pages for citation attribution
         lines = clean.split("\n\n")
         current_page_lines = []
         page_idx = 1
@@ -176,7 +171,7 @@ class MultiDocumentProcessor:
             current_len += len(line)
             if current_len >= 1800:
                 pages.append({
-                    "doc_name": filename,
+                    "doc_name": label,
                     "doc_label": label,
                     "page": page_idx,
                     "text": "\n\n".join(current_page_lines),
@@ -188,7 +183,7 @@ class MultiDocumentProcessor:
 
         if current_page_lines:
             pages.append({
-                "doc_name": filename,
+                "doc_name": label,
                 "doc_label": label,
                 "page": page_idx,
                 "text": "\n\n".join(current_page_lines),
@@ -198,8 +193,7 @@ class MultiDocumentProcessor:
 
     def extract_from_csv(self, file_path: str, doc_label: Optional[str] = None) -> List[Dict[str, Any]]:
         """Converts tabular CSV rows into semantic key-value text blocks."""
-        filename = os.path.basename(file_path)
-        label = doc_label or filename
+        label = doc_label or os.path.basename(file_path)
         pages: List[Dict[str, Any]] = []
 
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -207,7 +201,6 @@ class MultiDocumentProcessor:
             headers = reader.fieldnames or []
             rows = list(reader)
 
-        # Batch 20 rows per section/page
         batch_size = 20
         for i in range(0, len(rows), batch_size):
             batch = rows[i:i + batch_size]
@@ -218,26 +211,27 @@ class MultiDocumentProcessor:
 
             clean = "\n".join(row_texts)
             pages.append({
-                "doc_name": filename,
+                "doc_name": label,
                 "doc_label": label,
                 "page": (i // batch_size) + 1,
-                "text": f"Table: {filename} (Headers: {', '.join(headers)})\n\n{clean}",
+                "text": f"Table: {label} (Headers: {', '.join(headers)})\n\n{clean}",
                 "char_count": len(clean)
             })
         return pages
 
-    def process_multiple_files(self, file_paths: List[str]):
-        """Unified multi-format batch processor."""
+    def process_multiple_files(self, file_paths: List[str], doc_labels: Optional[List[str]] = None):
+        """Unified multi-format batch processor with explicit provenance labeling."""
         all_pages: List[Dict[str, Any]] = []
         doc_registry: Dict[str, Dict[str, Any]] = {}
 
-        for p in file_paths:
-            doc_pages = self.extract_from_file(p)
-            fname = os.path.basename(p)
+        for idx, p in enumerate(file_paths):
+            label = doc_labels[idx] if doc_labels and idx < len(doc_labels) else os.path.basename(p)
+            doc_pages = self.extract_from_file(p, doc_label=label)
+            fname = label
             doc_registry[fname] = {
                 "pages": len(doc_pages),
                 "total_chars": sum(pg["char_count"] for pg in doc_pages),
-                "format": os.path.splitext(p)[1].upper(),
+                "format": os.path.splitext(label)[1].upper(),
                 "file_path": p
             }
             all_pages.extend(doc_pages)

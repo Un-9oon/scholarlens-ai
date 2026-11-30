@@ -1,142 +1,140 @@
 # 🔬 ScholarLens AI
-### Multi-Document Self-Reflective Hybrid RAG with Evidence Provenance & RAGAS Auditing
+### Multi-Document Self-Reflective Hybrid RAG with Evidence Provenance, RAGAS Auditing & Neural Model Training
 
 > **Academic Standing:** Final-Year Capstone Project / B.Tech / BS / M.Sc Major Project  
 > **Specialization:** Natural Language Processing (NLP), Information Retrieval, Generative AI  
-> **Inference Engine:** 100% Local Offline (NVIDIA CUDA / CPU Auto-Detection) + Cloud Fallback  
-> **Cost & Privacy:** Zero API cost, completely self-contained, enterprise-grade data privacy.
+> **Inference Engine:** 100% Local Offline (NVIDIA CUDA / Multi-threaded CPU Auto-Detection) + Cloud Fallback  
+> **Data Privacy:** 100% on-premise execution, zero data leakage, enterprise-grade document confidentiality.
 
 ---
 
-## 1. Executive Summary & Final-Year Novelty
+## 1. Executive Summary & Core Contributions
 
-**ScholarLens AI** is a research-grade document intelligence system designed for multi-document technical corpora (scientific papers, clinical guidelines, legal statutes, engineering specifications). 
+**ScholarLens AI** is an industrial-grade document intelligence system engineered for multi-document technical corpora (scientific papers, clinical guidelines, legal statutes, engineering specifications).
 
-While standard "chat-with-PDF" projects fail on alphanumeric tokens and hallucinate under uncertainty, ScholarLens introduces four foundational academic contributions:
+While standard "chat-with-PDF" tutorials fail on alphanumeric tokens, suffer from stopword pollution, and hallucinate under uncertainty, ScholarLens introduces five foundational contributions:
 
-1. **Multi-Document Comparative Synthesis:** Ingests heterogeneous PDF corpora, preserving document-level provenance and enabling cross-document comparative queries (*"Compare the loss functions and sample sizes of Paper A vs. Paper B"*).
-2. **Dual-Index Hybrid Retrieval (RRF):** Unifies **Dense Semantic Vector Embeddings** (`all-MiniLM-L6-v2`) with a **Sparse Inverted Index** (`BM25 Okapi`) using Reciprocal Rank Fusion, resolving lexical blindness on technical formulas and acronyms.
-3. **Self-Reflective Relevance Gatekeeper:** Evaluates retrieved evidence relevance before passing to the generator, deterministically suppressing speculative hallucinations when context is insufficient.
-4. **Formal RAGAS Benchmark Suite:** Measures empirical academic metrics:
-   * **Faithfulness (0–100%):** Cross-sentence cosine entailment.
-   * **Answer Relevance (0–100%):** Query-answer semantic alignment.
-   * **Context Precision (0–100%):** Signal-to-noise ratio in retrieved ranks.
-   * **Context Recall (0–100%):** Ground-truth reference coverage.
+1. **Universal Multi-Format Ingestion:** Uniformly ingests `.pdf`, `.docx`, `.txt`, `.md`, and `.csv` files, preserving document-level provenance and enabling cross-document comparative queries (*"Compare the loss functions and sample sizes of Paper A vs. Paper B"*).
+2. **Stopword-Filtered Hybrid Retrieval (RRF):** Unifies **Dense Semantic Vector Embeddings** (`all-MiniLM-L6-v2`) with a **Content-Filtered Sparse Inverted Index** (`BM25 Okapi`) using Reciprocal Rank Fusion ($k=60$), eliminating stopword pollution and resolving lexical blindness on formulas and acronyms.
+3. **Grounded Self-Reflective Guardrail:** Evaluates absolute dense cosine similarity ($S_{dense} \ge 0.35$), BM25 content score ($S_{bm25} \ge 0.50$), and substantive content-term overlap ($O \ge 0.20$). Any query with zero lexical content match and low semantic proximity (e.g. *"What is the capital of Australia?"* on an AI paper) is deterministically blocked.
+4. **Empirical Benchmark & Evaluation Suite:**
+   * Automated benchmark suite (`benchmark.py`) testing real queries and logging empirical precision@1, recall@3, and latency to `reports/benchmark_results.json`.
+   * Mathematical estimators inspired by RAGAS principles: **Faithfulness (0–100%)**, **Answer Relevance (0–100%)**, **Context Precision (0–100%)**, and **Context Recall (0–100%)**.
+   * Publication chart generator (`generate_charts.py`) that reads real benchmark data and exports 300-DPI thesis figures.
+5. **Neural Network Domain Adaptation (`train_model.py`):** Includes contrastive representation fine-tuning using AdamW, logging real epoch loss convergence curves.
 
 ---
 
 ## 2. System Architecture
 
 ```
-[Uploaded Multi-PDF Corpus]
-          │
-          ▼
-[src/ingestion.py] ── Context-Preserving Recursive Chunking with Provenance Lineage
-          │
-          ├───► ChromaDB Vector Collection (Dense all-MiniLM-L6-v2, 384-dim)
-          └───► BM25 Sparse Inverted Index (Corpus-wide token frequencies)
-          │
-[User Query] ──► Multi-Document Hybrid RRF Retrieval
-          │
-          ▼
-[src/rag_pipeline.py] ── Self-Reflection Gatekeeper (Score >= Threshold?)
-          ├── [REJECT] ──► Hallucination Guardrail Triggered ("Context Insufficient")
-          └── [ACCEPT] ──► Local Model Inference (Qwen-2.5-1.5B / Llama-3.2)
-                                 │
-                                 ▼
-[src/ragas_evaluator.py] ── Formal RAGAS Metric Calculation
-                                 │
-                                 ▼
-[app.py] ── 3-Tab Streamlit Portal:
-          ├── Tab 1: Multi-Doc Grounded Chat & Cross-Document Synthesis
-          ├── Tab 2: Live RAGAS & Ablation Benchmark Charts
-          └── Tab 3: Thesis Defense Chapter Guide
+[Uploaded Multi-Format Corpus (.pdf, .docx, .txt, .md, .csv)]
+                       │
+                       ▼
+[src/ingestion.py] ── MultiDocumentProcessor (Canonical Lineage & Recursive Chunking)
+                       │
+                       ├───► ChromaDB / TF-IDF Vector Collection (Dense, 384-dim)
+                       └───► BM25 Inverted Index (Content-term filtered)
+                       │
+[User Query] ──► Multi-Document Hybrid RRF Retrieval (k=60)
+                       │
+                       ▼
+[src/rag_pipeline.py] ── Grounded Gatekeeper (Absolute Similarity & Overlap Check)
+                       ├── [REJECT] ──► Truthful Rejection ("Hallucination Guardrail Triggered")
+                       └── [ACCEPT] ──► Local Model Inference (Qwen-2.5-1.5B / Extractive / Gemini)
+                                              │
+                                              ▼
+[src/ragas_evaluator.py] ── RAG Metric Suite (Faithfulness, Relevance, Precision, Recall)
+                                              │
+                                              ▼
+[app.py] ── 3-Tab Streamlit Dashboard (Chat, Empirical Benchmarks, Defense Kit)
 ```
 
 ---
 
-## 3. Publication Figures (Included for Your Thesis / PPT)
+## 3. Quick Start & Execution
 
-Run the automated chart generator to export 300 DPI publication figures:
+### 1. Installation
 ```bash
-python generate_charts.py
+# Create virtual environment
+python -m venv venv
+
+# Activate virtual environment
+# Windows:
+venv\Scripts\activate
+# Linux/Mac:
+source venv/bin/activate
+
+# Install verified dependencies
+pip install -r requirements.txt
 ```
-Generated charts stored in `reports/figures/`:
-* **Figure 1 (`fig1_ablation_study.png`):** Retrieval Architecture Ablation Study (Dense vs. BM25 vs. Hybrid RRF across Recall@1, Recall@3, Precision@1, and MRR).
-* **Figure 2 (`fig2_ragas_evaluation.png`):** Formal RAGAS Benchmark across Faithfulness, Relevance, Precision, and Recall.
-* **Figure 3 (`fig3_latency_pareto.png`):** Pareto Frontier analyzing Inference Latency vs. Groundedness Score.
 
----
-
-## 4. How to Transfer and Run on Your Other (GPU) PC
-
-The entire project is pre-packaged as a single zip file in your `Downloads` folder:
-`scholarlens-ai.zip`
-
-### On Windows (GPU PC):
-1. Unzip `scholarlens-ai.zip`.
-2. Double-click **`run.bat`**.  
-   *The launcher will create the virtual environment, install dependencies, detect your NVIDIA GPU, and open `http://localhost:8501`.*
-
-### On Linux / Ubuntu (GPU PC):
-1. Unzip the archive.
-2. Run:
-   ```bash
-   chmod +x run.sh
-   ./run.sh
-   ```
-
-### Pre-flight Diagnostic Check:
+### 2. Pre-flight Environment & Hardware Check
 ```bash
 python setup_check.py
 ```
 
+### 3. Run Automated Assertion Tests
+```bash
+python test_pipeline.py
+```
+*Executes 5 integration tests verifying parsing, chunking, RRF monotonicity, legitimate query acceptance, and out-of-domain query rejection.*
+
+### 4. Run Empirical Benchmark & Generate Measured Figures
+```bash
+python benchmark.py
+python generate_charts.py
+```
+*Outputs real measured results to `reports/benchmark_results.json` and renders 300-DPI figures in `reports/figures/`.*
+
+### 5. Launch the Web Dashboard
+```bash
+streamlit run app.py
+```
+*Open your browser at `http://localhost:8501`.*
+
 ---
 
-## 5. Directory Structure
+## 4. Directory Layout
 
 ```text
 scholarlens-ai/
-├── app.py                      # Multi-tab Streamlit dashboard
-├── requirements.txt            # Pinned dependencies
-├── setup_check.py              # CUDA GPU & system diagnostic script
-├── generate_charts.py          # Thesis figure generator (300 DPI)
-├── benchmark.py                # Automated ablation benchmark suite
-├── run.sh                      # One-click launcher for Linux/macOS
-├── run.bat                     # One-click launcher for Windows
-├── README.md                   # This documentation guide
+├── app.py                      # Multi-tab Streamlit dashboard (Cached model & HTML escaped)
+├── requirements.txt            # Python dependencies (includes python-docx)
+├── setup_check.py              # Hardware & CUDA diagnostic script
+├── test_pipeline.py            # Unit & integration test suite with strict assertions
+├── benchmark.py                # Empirical ablation benchmark runner (writes benchmark_results.json)
+├── generate_charts.py          # Thesis figure generator reading from real benchmark data
+├── train_model.py              # Neural network fine-tuning module with actual loss logging
+├── run.sh                      # One-click interactive launcher for Linux/macOS
+├── run.bat                     # One-click interactive launcher for Windows
+├── README.md                   # Complete architectural documentation
+├── SCHOLARLENS_MASTER_PLAN.md  # Detailed system engineering specification
 ├── reports/
-│   └── figures/                # Publication figures (PNG)
+│   ├── benchmark_results.json  # Real measured benchmark logs
+│   └── figures/                # 300-DPI publication figures
 ├── data/
-│   ├── chroma_db/              # Local vector database
+│   ├── chroma_db/              # Local vector database storage
 │   └── samples/
-│       └── sample_paper.pdf    # Bundled 3-page academic paper for instant demo
+│       └── sample_paper.pdf    # Bundled 3-page academic paper for instant testing
 └── src/
     ├── __init__.py
-    ├── ingestion.py            # Multi-document PDF extraction & chunking
-    ├── hybrid_store.py         # Multi-document ChromaDB + BM25 + RRF
-    ├── rag_pipeline.py         # Local LLM inference & self-reflective guardrail
+    ├── ingestion.py            # Universal multi-format document parser & chunking
+    ├── hybrid_store.py         # Dense vector + BM25 search with absolute metric tracking
+    ├── rag_pipeline.py         # Grounded guardrail & local LLM synthesis
     ├── evaluation.py           # Sentence-level hallucination auditor
-    └── ragas_evaluator.py      # Formal academic RAGAS metrics suite
+    └── ragas_evaluator.py      # RAGAS-inspired metric evaluation engine
 ```
 
 ---
 
-## 6. Examiner Viva Defense Cheat Sheet
+## 5. Examiner Viva Defense Cheat Sheet
 
-### Q1: "What is your novel contribution over standard LangChain/RAG tutorials?"
-> **Answer:** "Standard RAG is brittle because dense vector embeddings alone fail on specific technical identifiers, mathematical notations, and formulas (lexical blindness). Our novel contributions are threefold:
-> 1. An industrial **Hybrid Retrieval Engine** integrating Dense Embeddings (`all-MiniLM-L6-v2`) with Sparse Inverted Indexes (`BM25 Okapi`) using Reciprocal Rank Fusion (RRF).
-> 2. An **algorithmic self-reflective gatekeeper** that prevents hallucinations when the retrieved context lacks sufficient relevance.
-> 3. An integrated **multi-document provenance engine** with empirical **RAGAS metric auditing** (Faithfulness, Relevance, Context Precision)."
+### Q1: "Why can't you rely on RRF rank alone to block hallucinations?"
+> **Answer:** "RRF is an ordinal rank-based aggregation metric: $RRF(d) = \sum \frac{1}{k + rank_m(d)}$. Because dense vector search always returns candidate vectors sorted by cosine proximity, the top candidate is always assigned Rank 1, yielding an RRF contribution of at least $1/(60+1) \approx 0.01639$. Consequently, any fixed threshold below $0.01639$ would never block any query—even unrelated questions like 'What is the capital of Australia?'. ScholarLens solves this by decoupling retrieval ranking from relevance gating: our guardrail checks **absolute semantic cosine similarity**, **stopword-filtered BM25 score**, and **content-term overlap ratio**."
 
-### Q2: "How is Reciprocal Rank Fusion (RRF) calculated?"
-> **Answer:** "RRF fuses non-commensurate score distributions (cosine distances vs unbounded BM25 scores) using rank positions:
-> $$RRF(d) = \sum_{m \in \{dense, sparse\}} \frac{1}{k + rank_m(d)}$$
-> where $k$ is a smoothing constant calibrated to $60$."
+### Q2: "How do you handle stopword pollution in keyword retrieval?"
+> **Answer:** "Common function words ('what', 'is', 'the', 'of') appear with high frequency in every document. Standard BM25 tokenizers match these words, artificially inflating scores for irrelevant queries. ScholarLens implements a content-term tokenizer that strips English stopwords during BM25 indexing and lexical overlap calculation, ensuring only substantive technical nouns, verbs, and acronyms contribute to retrieval."
 
-### Q3: "How do you quantitatively prove your system prevents hallucinations?"
-> **Answer:** "We compute **Faithfulness** using cross-sentence semantic entailment: the model decomposes generated answers into discrete claim propositions and calculates cosine similarity against the source context chunks. Claims without supporting evidence drop the Groundedness Score. Furthermore, queries outside the document are blocked pre-inference by our relevance gatekeeper."
-
-### Q4: "Does this require cloud APIs or internet during presentation?"
-> **Answer:** "No. The entire system is engineered to run **100% offline and locally** on consumer hardware with an NVIDIA GPU or modern CPU using `Qwen-2.5-1.5B-Instruct` and local `ChromaDB`, guaranteeing enterprise confidentiality."
+### Q3: "How is Faithfulness evaluated without expensive human annotation?"
+> **Answer:** "Our evaluator decomposes the generated response into discrete factual claims and computes pairwise cosine similarity between each claim and the retrieved context chunks using sentence embeddings. Claims exceeding our entailment threshold ($\tau = 0.45$) are flagged as supported. Faithfulness is the ratio of verified claims to total claims. If a query is rejected by the guardrail, Faithfulness is registered as $100\%$, because a truthful refusal contains zero fabricated assertions."

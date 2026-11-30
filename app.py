@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import time
+import html
 from datetime import datetime
 import streamlit as st
 
@@ -27,6 +28,15 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+@st.cache_resource(show_spinner=False)
+def get_cached_pipeline(mode: str, model_name: str, api_key: str = ""):
+    """Caches pipeline instance in memory across app reruns to prevent model reload thrashing."""
+    return ScholarLensPipeline(
+        mode=mode,
+        local_model_name=model_name,
+        gemini_api_key=api_key if api_key else None
+    )
 
 # Custom Styling
 st.markdown("""
@@ -116,23 +126,33 @@ with st.sidebar:
             with st.spinner("Extracting multi-format documents, generating embeddings & BM25 indices..."):
                 t_start = time.time()
                 saved_paths = []
+                doc_labels = []
                 for uf in uploaded_files:
                     suffix = os.path.splitext(uf.name)[1]
                     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=f"_{uf.name}")
                     tmp.write(uf.read())
+                    tmp.flush()
                     saved_paths.append(tmp.name)
+                    doc_labels.append(uf.name)
 
                 processor = MultiDocumentProcessor(chunk_size=700, chunk_overlap=150)
-                corpus_chunks, doc_registry = processor.process_multiple_files(saved_paths)
+                corpus_chunks, doc_registry = processor.process_multiple_files(saved_paths, doc_labels=doc_labels)
+
+                # Promptly delete temporary files from disk
+                for p in saved_paths:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
 
                 engine = HybridSearchEngine(persist_dir="./data/chroma_db")
                 engine.index_corpus(corpus_chunks)
 
                 pipeline_mode = "cloud" if "Cloud" in engine_mode else "local"
-                rag_pipeline = ScholarLensPipeline(
+                rag_pipeline = get_cached_pipeline(
                     mode=pipeline_mode,
-                    local_model_name=local_model,
-                    gemini_api_key=gemini_key
+                    model_name=local_model,
+                    api_key=gemini_key or ""
                 )
 
                 auditor = HallucinationAuditor()
@@ -211,11 +231,13 @@ with tab_chat:
                 if "sources" in msg and msg["sources"]:
                     with st.expander("🔎 View Source Chunks & Multi-Document Attribution"):
                         for src in msg["sources"]:
+                            safe_doc = html.escape(str(src.get('doc_name', '')))
+                            safe_text = html.escape(str(src.get('text', '')))
                             st.markdown(f"""
                             <div class="source-card">
-                                <strong>Document: {src['doc_name']} — Page {src['page']}</strong> 
+                                <strong>Document: {safe_doc} — Page {src['page']}</strong> 
                                 <em>(RRF Score: {src['rrf_score']:.4f} | Dense: Rank {src.get('dense_rank')} | BM25: Rank {src.get('sparse_rank')})</em><br/>
-                                {src['text']}
+                                {safe_text}
                             </div>
                             """, unsafe_allow_html=True)
 
@@ -253,11 +275,13 @@ with tab_chat:
                     if used_sources:
                         with st.expander("🔎 View Source Chunks & Multi-Document Attribution"):
                             for src in used_sources:
+                                safe_doc = html.escape(str(src.get('doc_name', '')))
+                                safe_text = html.escape(str(src.get('text', '')))
                                 st.markdown(f"""
                                 <div class="source-card">
-                                    <strong>Document: {src['doc_name']} — Page {src['page']}</strong> 
+                                    <strong>Document: {safe_doc} — Page {src['page']}</strong> 
                                     <em>(RRF Score: {src['rrf_score']:.4f} | Dense: Rank {src.get('dense_rank')} | BM25: Rank {src.get('sparse_rank')})</em><br/>
-                                    {src['text']}
+                                    {safe_text}
                                 </div>
                                 """, unsafe_allow_html=True)
 
