@@ -6,8 +6,8 @@ Evaluates real retrieval pipelines on benchmark academic documents:
 3. Hybrid Reciprocal Rank Fusion (RRF)
 4. Self-Reflective Hallucination Guardrail Validation
 
-Measures real latency, precision@1, recall@3, and writes measured experimental
-results to reports/benchmark_results.json for honest plotting.
+Measures actual retrieval keyword-hit@1 and latency on a small labeled sample,
+plus guardrail classification metrics, then writes results for diagnostic plots.
 """
 
 import os
@@ -23,7 +23,6 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from src.ingestion import MultiDocumentProcessor
 from src.hybrid_store import HybridSearchEngine
 from src.rag_pipeline import ScholarLensPipeline
-from src.ragas_evaluator import AcademicRagasEvaluator
 
 REPORTS_DIR = "./reports"
 BENCHMARK_OUTPUT_FILE = os.path.join(REPORTS_DIR, "benchmark_results.json")
@@ -92,7 +91,6 @@ def run_benchmark(sample_file_path: str = "./data/samples/sample_paper.pdf"):
     engine = HybridSearchEngine(persist_dir="./data/benchmark_chroma")
     engine.index_corpus(chunks)
     pipeline = ScholarLensPipeline(mode="local")
-    evaluator = AcademicRagasEvaluator()
     print("      Hybrid engine successfully initialized.")
 
     # 3. Execution & Measurement Phase
@@ -110,24 +108,35 @@ def run_benchmark(sample_file_path: str = "./data/samples/sample_paper.pdf"):
     hybrid_hits = 0
     guardrail_correct = 0
     total_relevant = sum(1 for b in BENCHMARK_SUITE if b["is_relevant"])
-    total_irrelevant = sum(1 for b in BENCHMARK_SUITE if not b["is_relevant"])
+    true_positive = false_positive = true_negative = false_negative = 0
 
     for b in BENCHMARK_SUITE:
         q = b["query"]
         expected = b["expected_terms"]
         is_rel = b["is_relevant"]
 
-        # Run Search
+        # Measure each retriever's own top result, then the fused result.
+        t_start = time.time()
+        dense_results = engine.dense_search(q, top_k=1)
+        dense_ms = round((time.time() - t_start) * 1000, 2)
+        t_start = time.time()
+        sparse_results = engine.sparse_search(q, top_k=1)
+        sparse_ms = round((time.time() - t_start) * 1000, 2)
         t_start = time.time()
         retrieved = engine.hybrid_search(q, top_k=3)
-        t_search = round((time.time() - t_start) * 1000, 2)
-        hybrid_latencies.append(t_search)
+        hybrid_ms = round((time.time() - t_start) * 1000, 2)
+        dense_latencies.append(dense_ms)
+        bm25_latencies.append(sparse_ms)
+        hybrid_latencies.append(hybrid_ms)
 
-        # Check individual channel ranks
-        top_chunk = retrieved[0] if retrieved else {}
-        top_cid = top_chunk.get("chunk_id", "None")
-        top_dense_rank = top_chunk.get("dense_rank", -1)
-        top_sparse_rank = top_chunk.get("sparse_rank", -1)
+        dense_top = dense_results[0] if dense_results else {}
+        sparse_top = sparse_results[0] if sparse_results else {}
+        hybrid_top = retrieved[0] if retrieved else {}
+        dense_rank = dense_top.get("dense_rank", -1)
+        sparse_rank = sparse_top.get("sparse_rank", -1)
+        dense_id = dense_top.get("chunk_id", "None")
+        sparse_id = sparse_top.get("chunk_id", "None")
+        hybrid_id = hybrid_top.get("chunk_id", "None")
 
         # Guardrail check
         is_accepted, conf, reason = pipeline.grade_relevance(q, retrieved)
@@ -137,9 +146,9 @@ def run_benchmark(sample_file_path: str = "./data/samples/sample_paper.pdf"):
             t = text.lower()
             return any(term.lower() in t for term in terms)
 
-        hit_hybrid = is_rel and retrieved and has_term(retrieved[0]["text"], expected)
-        hit_dense = is_rel and top_dense_rank == 1 and has_term(top_chunk.get("text", ""), expected)
-        hit_bm25 = is_rel and top_sparse_rank == 1 and has_term(top_chunk.get("text", ""), expected)
+        hit_hybrid = bool(is_rel and hybrid_top and has_term(hybrid_top.get("text", ""), expected))
+        hit_dense = bool(is_rel and dense_top and has_term(dense_top.get("text", ""), expected))
+        hit_bm25 = bool(is_rel and sparse_top and has_term(sparse_top.get("text", ""), expected))
 
         if hit_hybrid:
             hybrid_hits += 1
@@ -152,19 +161,34 @@ def run_benchmark(sample_file_path: str = "./data/samples/sample_paper.pdf"):
         guardrail_passed = (is_rel and is_accepted) or (not is_rel and not is_accepted)
         if guardrail_passed:
             guardrail_correct += 1
+        if is_rel and is_accepted:
+            true_positive += 1
+        elif is_rel:
+            false_negative += 1
+        elif is_accepted:
+            false_positive += 1
+        else:
+            true_negative += 1
 
         guardrail_status = "PASSED" if is_accepted else "REJECTED"
         q_type = "Relevant" if is_rel else "Noise"
 
-        print(f"{b['id']:<10} | {q_type:<10} | Rank {top_dense_rank:<7} | Rank {top_sparse_rank:<7} | {top_cid[:10]:<12} | {guardrail_status:<10} | {t_search}ms")
+        print(f"{b['id']:<10} | {q_type:<10} | Dense {dense_id[:8]:<8} | BM25 {sparse_id[:8]:<8} | RRF {hybrid_id[:8]:<8} | {guardrail_status:<10} | {hybrid_ms}ms")
 
         results_log.append({
             "query_id": b["id"],
             "query": q,
             "is_relevant": is_rel,
-            "latency_ms": t_search,
-            "dense_rank": top_dense_rank,
-            "sparse_rank": top_sparse_rank,
+            "dense_latency_ms": dense_ms,
+            "sparse_latency_ms": sparse_ms,
+            "hybrid_latency_ms": hybrid_ms,
+            "latency_ms": hybrid_ms,
+            "dense_top_chunk_id": dense_id,
+            "sparse_top_chunk_id": sparse_id,
+            "hybrid_top_chunk_id": hybrid_id,
+            "dense_keyword_hit": bool(hit_dense),
+            "sparse_keyword_hit": bool(hit_bm25),
+            "hybrid_keyword_hit": bool(hit_hybrid),
             "guardrail_status": guardrail_status,
             "guardrail_correct": guardrail_passed,
             "confidence": conf
@@ -176,26 +200,38 @@ def run_benchmark(sample_file_path: str = "./data/samples/sample_paper.pdf"):
     hybrid_precision = round((hybrid_hits / total_relevant) * 100, 1) if total_relevant else 0.0
     guardrail_accuracy = round((guardrail_correct / len(BENCHMARK_SUITE)) * 100, 1)
     avg_latency = round(float(np.mean(hybrid_latencies)), 2)
+    guardrail_precision = round(true_positive / max(1, true_positive + false_positive) * 100, 1)
+    guardrail_recall = round(true_positive / max(1, true_positive + false_negative) * 100, 1)
+    guardrail_f1 = round(2 * guardrail_precision * guardrail_recall / max(1, guardrail_precision + guardrail_recall), 1)
 
     print("-" * 85)
     print(f"\n[4/4] Empirical Metrics Summary:")
-    print(f"      • Dense Precision@1    : {dense_precision}%")
-    print(f"      • BM25 Precision@1     : {bm25_precision}%")
-    print(f"      • Hybrid RRF Precision@1: {hybrid_precision}%")
+    print(f"      • Dense keyword hit@1  : {dense_precision}%")
+    print(f"      • BM25 keyword hit@1   : {bm25_precision}%")
+    print(f"      • Hybrid keyword hit@1 : {hybrid_precision}%")
     print(f"      • Guardrail Accuracy   : {guardrail_accuracy}% ({guardrail_correct}/{len(BENCHMARK_SUITE)} correct decisions)")
     print(f"      • Mean Query Latency   : {avg_latency} ms")
 
     benchmark_data = {
+        "schema_version": 2,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "corpus_file": sample_file_path,
         "total_chunks": len(chunks),
         "total_queries": len(BENCHMARK_SUITE),
+        "metric_definition": "A retriever keyword hit@1 means any declared expected term appears in its top passage. Guardrail scores use the hand-labeled relevant/noise queries. This small benchmark is diagnostic, not a general quality estimate.",
         "metrics": {
-            "dense_precision_at_1": dense_precision,
-            "bm25_precision_at_1": bm25_precision,
-            "hybrid_rrf_precision_at_1": hybrid_precision,
+            "dense_keyword_hit_at_1": dense_precision,
+            "sparse_keyword_hit_at_1": bm25_precision,
+            "hybrid_keyword_hit_at_1": hybrid_precision,
             "guardrail_accuracy": guardrail_accuracy,
-            "mean_latency_ms": avg_latency
+            "guardrail_precision": guardrail_precision,
+            "guardrail_recall": guardrail_recall,
+            "guardrail_f1": guardrail_f1,
+            "dense_mean_latency_ms": round(float(np.mean(dense_latencies)), 2),
+            "sparse_mean_latency_ms": round(float(np.mean(bm25_latencies)), 2),
+            "hybrid_mean_latency_ms": avg_latency,
+            "mean_latency_ms": avg_latency,
+            "guardrail_confusion": {"true_positive": true_positive, "false_positive": false_positive, "true_negative": true_negative, "false_negative": false_negative}
         },
         "query_details": results_log
     }

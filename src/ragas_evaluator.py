@@ -13,12 +13,12 @@ except ImportError:
 
 class AcademicRagasEvaluator:
     """
-    Deterministic Evaluation Suite for RAG Systems.
-    Implements mathematical heuristic estimators inspired by RAGAS principles:
-    1. Faithfulness: Fraction of generated claims semantically grounded in retrieved context.
-    2. Answer Relevance: Semantic proximity between user query and generated response.
-    3. Context Precision: Rank-weighted signal-to-noise ratio in retrieved context.
-    4. Context Recall: Coverage of reference query information within retrieved chunks.
+    Deterministic similarity diagnostics inspired by RAG evaluation ideas.
+    These indicators do not establish entailment, truth, or citation correctness:
+    1. Similarity support: Fraction of answer sentences above a context-similarity threshold.
+    2. Query similarity: Similarity between the query and response.
+    3. Context ranking: Rank-weighted query-to-context similarity.
+    4. Token coverage: Query content-token coverage in retrieved text.
     
     Uses SentenceTransformers when available, with automatic TF-IDF cosine similarity fallback.
     """
@@ -51,8 +51,8 @@ class AcademicRagasEvaluator:
     def compute_faithfulness(self, answer: str, context_chunks: List[Dict[str, Any]]) -> float:
         """Computes fraction of answer claims that have verified support in the context."""
         if "Hallucination Guardrail Triggered" in answer:
-            # An explicit, truthful rejection contains zero fabricated claims
-            return 100.0
+            # A refusal has no answer claims to compare with evidence.
+            return 0.0
 
         claims = self.split_claims(answer)
         if not claims:
@@ -68,10 +68,13 @@ class AcademicRagasEvaluator:
             sim_matrix = cosine_similarity(claim_embs, context_embs)
             threshold = 0.45
         else:
-            vec = TfidfVectorizer().fit(claims + context_texts)
-            claim_embs = vec.transform(claims)
-            context_embs = vec.transform(context_texts)
-            sim_matrix = cosine_similarity(claim_embs, context_embs)
+            try:
+                vec = TfidfVectorizer().fit(claims + context_texts)
+                claim_embs = vec.transform(claims)
+                context_embs = vec.transform(context_texts)
+                sim_matrix = cosine_similarity(claim_embs, context_embs)
+            except ValueError:
+                return 0.0
             threshold = 0.18
 
         supported = 0
@@ -87,8 +90,8 @@ class AcademicRagasEvaluator:
         if not answer.strip():
             return 0.0
         if "Hallucination Guardrail Triggered" in answer:
-            # Rejection is relevant to an unanswerable question
-            return 90.0
+            # A refusal is not a generated answer whose relevance can be scored.
+            return 0.0
 
         if self.encoder is not None:
             q_emb = self.encoder.encode([query])
@@ -96,10 +99,13 @@ class AcademicRagasEvaluator:
             sim = float(cosine_similarity(q_emb, a_emb)[0][0])
             normalized = round(max(0.0, min(1.0, (sim - 0.1) / 0.70)) * 100, 2)
         else:
-            vec = TfidfVectorizer().fit([query, answer])
-            q_emb = vec.transform([query])
-            a_emb = vec.transform([answer])
-            sim = float(cosine_similarity(q_emb, a_emb)[0][0])
+            try:
+                vec = TfidfVectorizer().fit([query, answer])
+                q_emb = vec.transform([query])
+                a_emb = vec.transform([answer])
+                sim = float(cosine_similarity(q_emb, a_emb)[0][0])
+            except ValueError:
+                return 0.0
             normalized = round(max(0.0, min(1.0, sim * 1.6)) * 100, 2)
 
         return normalized
@@ -117,10 +123,13 @@ class AcademicRagasEvaluator:
             sims = cosine_similarity(q_emb, c_embs)[0]
             rel_thresh = 0.35
         else:
-            vec = TfidfVectorizer().fit([query] + context_texts)
-            q_emb = vec.transform([query])
-            c_embs = vec.transform(context_texts)
-            sims = cosine_similarity(q_emb, c_embs)[0]
+            try:
+                vec = TfidfVectorizer().fit([query] + context_texts)
+                q_emb = vec.transform([query])
+                c_embs = vec.transform(context_texts)
+                sims = cosine_similarity(q_emb, c_embs)[0]
+            except ValueError:
+                return 0.0
             rel_thresh = 0.15
 
         relevant_flags = [1 if s >= rel_thresh else 0 for s in sims]
@@ -151,12 +160,10 @@ class AcademicRagasEvaluator:
         if not retrieved_chunks:
             return 0.0
 
-        combined_context = " ".join([c["text"] for c in retrieved_chunks]).lower()
-
         if ground_truth:
             reference_claims = self.split_claims(ground_truth)
             if not reference_claims:
-                return 100.0
+                return 0.0
 
             context_texts = [c["text"] for c in retrieved_chunks]
             if self.encoder is not None:
@@ -165,10 +172,13 @@ class AcademicRagasEvaluator:
                 sim_matrix = cosine_similarity(ref_embs, c_embs)
                 covered = sum(1 for i in range(len(reference_claims)) if float(np.max(sim_matrix[i])) >= 0.40)
             else:
-                vec = TfidfVectorizer().fit(reference_claims + context_texts)
-                ref_embs = vec.transform(reference_claims)
-                c_embs = vec.transform(context_texts)
-                sim_matrix = cosine_similarity(ref_embs, c_embs)
+                try:
+                    vec = TfidfVectorizer().fit(reference_claims + context_texts)
+                    ref_embs = vec.transform(reference_claims)
+                    c_embs = vec.transform(context_texts)
+                    sim_matrix = cosine_similarity(ref_embs, c_embs)
+                except ValueError:
+                    return 0.0
                 covered = sum(1 for i in range(len(reference_claims)) if float(np.max(sim_matrix[i])) >= 0.15)
 
             return round((covered / len(reference_claims)) * 100, 2)
@@ -176,9 +186,10 @@ class AcademicRagasEvaluator:
         # Unsupervised entity/concept coverage
         query_terms = self._extract_content_tokens(query)
         if not query_terms:
-            return 100.0
+            return 0.0
 
-        matched_terms = [t for t in query_terms if t in combined_context]
+        context_terms = self._extract_content_tokens(" ".join(c["text"] for c in retrieved_chunks))
+        matched_terms = query_terms.intersection(context_terms)
         recall = (len(matched_terms) / len(query_terms)) * 100.0
         return round(recall, 2)
 

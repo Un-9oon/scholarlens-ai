@@ -96,3 +96,8 @@ def run_pipeline_tests():
 
 if __name__ == "__main__":
     run_pipeline_tests()
+
+
+def test_pipeline_suite():
+    """Expose the existing assertion suite to pytest discovery."""
+    assert run_pipeline_tests() is True

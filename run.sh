@@ -3,6 +3,8 @@
 # ScholarLens AI - One-Click Launcher for Linux / macOS
 # =========================================================
 
+cd "$(dirname "$0")" || exit 1
+
 echo "========================================================="
 echo "🔬 ScholarLens AI: Final-Year Capstone System"
 echo "========================================================="

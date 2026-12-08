@@ -44,9 +44,10 @@ class HybridSearchEngine:
         os.makedirs(self.persist_dir, exist_ok=True)
 
         self.custom_trained_path = "./models/custom_scholarlens_embedder"
+        custom_model_ready = os.path.isfile(os.path.join(self.custom_trained_path, "modules.json"))
         if model_name:
             self.model_name = model_name
-        elif os.path.exists(self.custom_trained_path) and os.listdir(self.custom_trained_path):
+        elif custom_model_ready:
             self.model_name = self.custom_trained_path
             print(f"[+] Loaded CUSTOM TRAINED student embedding weights from: {self.custom_trained_path}")
         else:
@@ -97,10 +98,9 @@ class HybridSearchEngine:
         self.indexed_docs.clear()
 
     def index_corpus(self, chunks: List[Dict[str, Any]]):
+        self.reset()
         if not chunks:
             return
-
-        self.reset()
         self.indexed_chunks = chunks
         self.chunk_id_map = {c["chunk_id"]: c for c in chunks}
         self.indexed_docs = sorted(list(set(c["doc_name"] for c in chunks)))
@@ -147,75 +147,34 @@ class HybridSearchEngine:
         rrf_k: int = 60,
         candidate_pool: int = 15
     ) -> List[Dict[str, Any]]:
-        if not self.indexed_chunks or self.bm25 is None:
+        if not self.indexed_chunks or self.bm25 is None or top_k <= 0 or candidate_pool <= 0:
             return []
-
-        query_pool = min(candidate_pool, len(self.indexed_chunks))
+        if rrf_k < 0:
+            raise ValueError("rrf_k must be non-negative")
         content_query_tokens = self._tokenize(query, remove_stopwords=True)
         content_terms_set = set(content_query_tokens)
-
-        # 1. Dense Search with Absolute Similarity Extraction
-        dense_ids = []
-        dense_sim_map: Dict[str, float] = {}
-
-        if self.collection:
-            where_filter = {"doc_name": doc_filter} if doc_filter else None
-            dense_response = self.collection.query(
-                query_texts=[query],
-                n_results=query_pool,
-                where=where_filter,
-                include=["documents", "metadatas", "distances"]
-            )
-            dense_ids = dense_response["ids"][0] if dense_response["ids"] else []
-            dense_distances = dense_response["distances"][0] if "distances" in dense_response and dense_response["distances"] else []
-            for cid, dist in zip(dense_ids, dense_distances):
-                dense_sim_map[cid] = max(0.0, min(1.0, 1.0 - float(dist)))
-        elif self.tfidf_vectorizer is not None and self.tfidf_matrix is not None:
-            q_vec = self.tfidf_vectorizer.transform([query])
-            sims = cosine_similarity(q_vec, self.tfidf_matrix)[0]
-            top_dense_indices = np.argsort(sims)[::-1][:query_pool]
-            dense_ids = [self.indexed_chunks[i]["chunk_id"] for i in top_dense_indices]
-            for i in top_dense_indices:
-                cid = self.indexed_chunks[i]["chunk_id"]
-                dense_sim_map[cid] = float(sims[i])
-
-        # 2. Sparse BM25 Search using Content Tokens (prevents stopword pollution)
-        if content_query_tokens:
-            bm25_scores = self.bm25.get_scores(content_query_tokens)
-        else:
-            bm25_scores = np.zeros(len(self.indexed_chunks))
-
-        valid_indices = range(len(self.indexed_chunks))
-        if doc_filter:
-            valid_indices = [
-                idx for idx, c in enumerate(self.indexed_chunks)
-                if c["doc_name"] == doc_filter
-            ]
-
-        if not valid_indices:
+        dense_hits = self.dense_search(query, top_k=candidate_pool, doc_filter=doc_filter)
+        sparse_hits = self.sparse_search(query, top_k=candidate_pool, doc_filter=doc_filter)
+        if not dense_hits and not sparse_hits:
             return []
 
-        filtered_scores = [(idx, float(bm25_scores[idx])) for idx in valid_indices]
-        filtered_scores.sort(key=lambda x: x[1], reverse=True)
-        bm25_top_candidates = filtered_scores[:query_pool]
-
-        bm25_score_map: Dict[str, float] = {}
-        for idx, score in filtered_scores:
-            cid = self.indexed_chunks[idx]["chunk_id"]
-            bm25_score_map[cid] = score
-
-        # 3. Reciprocal Rank Fusion
+        # Reciprocal Rank Fusion over independently ranked channels.
         rrf_scores: Dict[str, float] = {}
         dense_ranks: Dict[str, int] = {}
         sparse_ranks: Dict[str, int] = {}
+        dense_sim_map: Dict[str, float] = {}
+        bm25_score_map: Dict[str, float] = {}
 
-        for rank, cid in enumerate(dense_ids):
+        for rank, hit in enumerate(dense_hits):
+            cid = hit["chunk_id"]
             dense_ranks[cid] = rank + 1
+            dense_sim_map[cid] = hit["dense_similarity"]
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank + 1))
 
-        for rank, (idx, score) in enumerate(bm25_top_candidates):
-            cid = self.indexed_chunks[idx]["chunk_id"]
+        for rank, hit in enumerate(sparse_hits):
+            cid = hit["chunk_id"]
             sparse_ranks[cid] = rank + 1
+            bm25_score_map[cid] = hit["bm25_score"]
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank + 1))
 
         # Sort candidate pool by RRF score
@@ -237,4 +196,75 @@ class HybridSearchEngine:
             chunk["matched_terms"] = sorted(list(matched_terms))
             results.append(chunk)
 
+        return results
+
+    def dense_search(
+        self,
+        query: str,
+        top_k: int = 4,
+        doc_filter: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return the dense channel's own ranked results with absolute similarity."""
+        valid_indices = [
+            idx for idx, chunk in enumerate(self.indexed_chunks)
+            if doc_filter is None or chunk["doc_name"] == doc_filter
+        ]
+        if not valid_indices or top_k <= 0:
+            return []
+        limit = min(top_k, len(valid_indices))
+        if self.collection:
+            where_filter = {"doc_name": doc_filter} if doc_filter else None
+            response = self.collection.query(
+                query_texts=[query], n_results=limit, where=where_filter,
+                include=["distances"]
+            )
+            ids = response.get("ids", [[]])[0]
+            distances = response.get("distances", [[]])[0]
+            scored_ids = [(cid, max(0.0, min(1.0, 1.0 - float(distance))))
+                          for cid, distance in zip(ids, distances)]
+        elif self.tfidf_vectorizer is not None and self.tfidf_matrix is not None:
+            query_vector = self.tfidf_vectorizer.transform([query])
+            similarities = cosine_similarity(query_vector, self.tfidf_matrix)[0]
+            ranked_indices = sorted(valid_indices, key=lambda idx: float(similarities[idx]), reverse=True)[:limit]
+            scored_ids = [
+                (self.indexed_chunks[idx]["chunk_id"], float(similarities[idx]))
+                for idx in ranked_indices
+            ]
+        else:
+            return []
+
+        results = []
+        for rank, (chunk_id, similarity) in enumerate(scored_ids, start=1):
+            if chunk_id not in self.chunk_id_map:
+                continue
+            hit = self.chunk_id_map[chunk_id].copy()
+            hit["dense_rank"] = rank
+            hit["dense_similarity"] = round(similarity, 4)
+            results.append(hit)
+        return results
+
+    def sparse_search(
+        self,
+        query: str,
+        top_k: int = 4,
+        doc_filter: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return the BM25 channel's own ranked results."""
+        if self.bm25 is None or top_k <= 0:
+            return []
+        valid_indices = [
+            idx for idx, chunk in enumerate(self.indexed_chunks)
+            if doc_filter is None or chunk["doc_name"] == doc_filter
+        ]
+        if not valid_indices:
+            return []
+        tokens = self._tokenize(query, remove_stopwords=True)
+        scores = self.bm25.get_scores(tokens) if tokens else np.zeros(len(self.indexed_chunks))
+        ranked_indices = sorted(valid_indices, key=lambda idx: float(scores[idx]), reverse=True)[:min(top_k, len(valid_indices))]
+        results = []
+        for rank, idx in enumerate(ranked_indices, start=1):
+            hit = self.indexed_chunks[idx].copy()
+            hit["sparse_rank"] = rank
+            hit["bm25_score"] = round(float(scores[idx]), 4)
+            results.append(hit)
         return results

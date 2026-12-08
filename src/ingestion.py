@@ -2,8 +2,12 @@ import os
 import re
 import csv
 from typing import List, Dict, Any, Optional
-import pdfplumber
 from pypdf import PdfReader
+
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
 
 try:
     from docx import Document as DocxDocument
@@ -20,6 +24,8 @@ except ImportError:
 
 class SimpleRecursiveSplitter:
     def __init__(self, chunk_size: int = 700, chunk_overlap: int = 150):
+        if chunk_size <= 0 or chunk_overlap < 0 or chunk_overlap >= chunk_size:
+            raise ValueError("chunk_size must be positive and chunk_overlap must be between 0 and chunk_size")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
@@ -38,12 +44,13 @@ class SimpleRecursiveSplitter:
                     text.rfind("\n", start, end),
                     text.rfind(" ", start, end)
                 )
-                if break_point > start + 100:
+                if break_point > start + self.chunk_overlap:
                     end = break_point + 1
             chunk = text[start:end].strip()
             if chunk:
                 chunks.append(chunk)
-            start = end - self.chunk_overlap if end < text_len else text_len
+            # Always advance, even when a nearby separator creates a short chunk.
+            start = max(start + 1, end - self.chunk_overlap) if end < text_len else text_len
         return chunks
 
 
@@ -82,21 +89,22 @@ class MultiDocumentProcessor:
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".pdf":
             return self.extract_from_pdf(file_path, doc_label)
-        elif ext in [".docx", ".doc"]:
+        elif ext == ".docx":
             return self.extract_from_docx(file_path, doc_label)
         elif ext in [".txt", ".md"]:
             return self.extract_from_text(file_path, doc_label)
         elif ext == ".csv":
             return self.extract_from_csv(file_path, doc_label)
         else:
-            # Fallback text reading
-            return self.extract_from_text(file_path, doc_label)
+            raise ValueError(f"Unsupported file type: {ext or '(no extension)'}")
 
     def extract_from_pdf(self, file_path: str, doc_label: Optional[str] = None) -> List[Dict[str, Any]]:
         label = doc_label or os.path.basename(file_path)
         pages: List[Dict[str, Any]] = []
 
         try:
+            if pdfplumber is None:
+                raise ImportError("pdfplumber is unavailable; using pypdf fallback")
             with pdfplumber.open(file_path) as pdf:
                 for idx, page in enumerate(pdf.pages):
                     raw = page.extract_text() or ""
@@ -106,6 +114,7 @@ class MultiDocumentProcessor:
                             "doc_name": label,
                             "doc_label": label,
                             "page": idx + 1,
+                            "source_location": f"Page {idx + 1}",
                             "text": clean,
                             "char_count": len(clean)
                         })
@@ -120,6 +129,7 @@ class MultiDocumentProcessor:
                         "doc_name": label,
                         "doc_label": label,
                         "page": idx + 1,
+                        "source_location": f"Page {idx + 1}",
                         "text": clean,
                         "char_count": len(clean)
                     })
@@ -130,24 +140,37 @@ class MultiDocumentProcessor:
         pages: List[Dict[str, Any]] = []
 
         if not HAS_DOCX:
-            return self.extract_from_text(file_path, doc_label=label)
+            raise ImportError("python-docx is required to read .docx files")
 
         doc = DocxDocument(file_path)
         full_text = []
-        for para in doc.paragraphs:
-            if para.text.strip():
-                full_text.append(para.text.strip())
+        from docx.oxml.table import CT_Tbl
+        from docx.oxml.text.paragraph import CT_P
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+        for child in doc.element.body.iterchildren():
+            if isinstance(child, CT_P):
+                paragraph = Paragraph(child, doc)
+                if paragraph.text.strip():
+                    full_text.append(paragraph.text.strip())
+            elif isinstance(child, CT_Tbl):
+                block = Table(child, doc)
+                for row in block.rows:
+                    cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                    if cells:
+                        full_text.append(" | ".join(cells))
 
         joined = "\n\n".join(full_text)
         words = joined.split()
-        page_size = 500
-        for i in range(0, max(1, len(words)), page_size):
-            chunk_words = words[i:i + page_size]
+        block_size = 500
+        for i in range(0, len(words), block_size):
+            chunk_words = words[i:i + block_size]
             clean = " ".join(chunk_words)
             pages.append({
                 "doc_name": label,
                 "doc_label": label,
-                "page": (i // page_size) + 1,
+                "page": (i // block_size) + 1,
+                "source_location": f"Block {(i // block_size) + 1}",
                 "text": clean,
                 "char_count": len(clean)
             })
@@ -174,6 +197,7 @@ class MultiDocumentProcessor:
                     "doc_name": label,
                     "doc_label": label,
                     "page": page_idx,
+                    "source_location": f"Section {page_idx}",
                     "text": "\n\n".join(current_page_lines),
                     "char_count": current_len
                 })
@@ -186,6 +210,7 @@ class MultiDocumentProcessor:
                 "doc_name": label,
                 "doc_label": label,
                 "page": page_idx,
+                "source_location": f"Section {page_idx}",
                 "text": "\n\n".join(current_page_lines),
                 "char_count": current_len
             })
@@ -210,10 +235,13 @@ class MultiDocumentProcessor:
                 row_texts.append(f"Row {i + r_idx + 1}: {row_str}")
 
             clean = "\n".join(row_texts)
+            start_row = i + 1
+            end_row = i + len(batch)
             pages.append({
                 "doc_name": label,
                 "doc_label": label,
                 "page": (i // batch_size) + 1,
+                "source_location": f"Rows {start_row}-{end_row}",
                 "text": f"Table: {label} (Headers: {', '.join(headers)})\n\n{clean}",
                 "char_count": len(clean)
             })
@@ -224,14 +252,26 @@ class MultiDocumentProcessor:
         all_pages: List[Dict[str, Any]] = []
         doc_registry: Dict[str, Dict[str, Any]] = {}
 
+        label_counts: Dict[str, int] = {}
+        used_labels = set()
         for idx, p in enumerate(file_paths):
-            label = doc_labels[idx] if doc_labels and idx < len(doc_labels) else os.path.basename(p)
+            original_label = doc_labels[idx] if doc_labels and idx < len(doc_labels) else os.path.basename(p)
+            label_counts[original_label] = label_counts.get(original_label, 0) + 1
+            occurrence = label_counts[original_label]
+            stem, ext = os.path.splitext(original_label)
+            label = original_label if occurrence == 1 else f"{stem} ({occurrence}){ext}"
+            while label in used_labels:
+                occurrence += 1
+                label_counts[original_label] = occurrence
+                label = f"{stem} ({occurrence}){ext}"
+            used_labels.add(label)
             doc_pages = self.extract_from_file(p, doc_label=label)
             fname = label
             doc_registry[fname] = {
                 "pages": len(doc_pages),
                 "total_chars": sum(pg["char_count"] for pg in doc_pages),
                 "format": os.path.splitext(label)[1].upper(),
+                "source_unit": {".pdf": "pages", ".docx": "blocks", ".txt": "sections", ".md": "sections", ".csv": "row groups"}.get(os.path.splitext(label)[1].lower(), "source units"),
                 "file_path": p
             }
             all_pages.extend(doc_pages)
@@ -251,6 +291,7 @@ class MultiDocumentProcessor:
                     "doc_name": pg["doc_name"],
                     "doc_label": pg["doc_label"],
                     "page": pg["page"],
+                    "source_location": pg.get("source_location", f"Page {pg['page']}"),
                     "sub_idx": sub_idx,
                     "global_id": global_id,
                     "char_length": len(chunk_txt.strip())

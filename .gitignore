@@ -12,6 +12,10 @@ __pycache__/
 # Data cache & databases (keep samples)
 data/chroma_db/
 data/benchmark_chroma/
+data/test_chroma/
+models/custom_scholarlens_embedder/
+reports/benchmark_results.json
+reports/figures/*.png
 *.tmp
 *.log
 

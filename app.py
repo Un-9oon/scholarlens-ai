@@ -21,6 +21,13 @@ from src.hybrid_store import HybridSearchEngine
 from src.rag_pipeline import ScholarLensPipeline
 from src.evaluation import HallucinationAuditor
 from src.ragas_evaluator import AcademicRagasEvaluator
+from src.visual_analysis import (
+    DEFAULT_VISION_MODEL,
+    DEFAULT_LOCAL_VISION_MODEL,
+    analyze_docx_images,
+    analyze_image_file,
+    analyze_pdf_visuals,
+)
 
 # ---------------------------------------------------------
 # Streamlit Page Configuration
@@ -122,7 +129,7 @@ st.markdown("""
         margin-top: 4px;
     }
 
-    /* RAGAS & Quality Badges */
+    /* Retrieval and quality badges */
     .badge-pill {
         display: inline-flex;
         align-items: center;
@@ -241,10 +248,32 @@ def load_benchmark_summary():
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                return data if data.get("schema_version") == 2 else None
         except Exception:
             pass
     return None
+
+
+def process_uploaded_documents(uploaded_files):
+    """Persist uploads only while parsing, and always remove temporary copies."""
+    saved_paths = []
+    labels = []
+    try:
+        for uploaded in uploaded_files:
+            suffix = os.path.splitext(os.path.basename(uploaded.name))[1].lower()
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(uploaded.getvalue())
+                saved_paths.append(tmp.name)
+            labels.append(os.path.basename(uploaded.name))
+        processor = MultiDocumentProcessor(chunk_size=700, chunk_overlap=150)
+        return processor.process_multiple_files(saved_paths, doc_labels=labels)
+    finally:
+        for path in saved_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 hw_desc, hw_device = get_hardware_status()
@@ -265,7 +294,7 @@ st.markdown(f"""
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
             <span class="status-pill status-green">● System Active</span>
             <span class="status-pill status-blue">⚡ {hw_desc}</span>
-            <span class="status-pill status-purple">🛡️ Guardrail: Active (θ=0.35)</span>
+            <span class="status-pill status-purple">🛡️ Evidence Gate: Active</span>
         </div>
     </div>
 </div>
@@ -277,33 +306,48 @@ st.markdown(f"""
 # ---------------------------------------------------------
 with st.sidebar:
     st.markdown("### 🧠 1. Model Adaptation")
-    custom_model_exists = os.path.exists("./models/custom_scholarlens_embedder")
+    custom_model_exists = os.path.isfile("./models/custom_scholarlens_embedder/modules.json")
     if custom_model_exists:
         st.success("✅ **Active Embedder:** Domain-Adapted Student Network (`./models/custom_scholarlens_embedder`)")
     else:
-        st.info("ℹ️ **Active Embedder:** Base `all-MiniLM-L6-v2` (Untrained)")
+        st.info("ℹ️ **Active Embedder:** Base `all-MiniLM-L6-v2`")
 
-    if st.button("🏋️ Train Custom Neural Network", help="Fine-tunes the embedding projection weights using contrastive loss", use_container_width=True):
+    if st.button("🏋️ Train Custom Neural Network", help="Fine-tunes the sentence-transformer with contrastive loss", use_container_width=True):
         with st.spinner("Executing Contrastive Training Loop (5 Epochs, AdamW)..."):
-            from train_model import train_scholarlens_model
-            metrics = train_scholarlens_model(epochs=5)
-            st.success("Training Complete! Custom weights & loss curve saved.")
-            st.rerun()
+            try:
+                from train_model import train_scholarlens_model
+                train_scholarlens_model(epochs=5)
+                if st.session_state.get("doc_loaded"):
+                    refreshed_engine = HybridSearchEngine(persist_dir="./data/chroma_db")
+                    refreshed_engine.index_corpus(st.session_state.get("corpus_chunks", []))
+                    st.session_state["engine"] = refreshed_engine
+                st.success("Training complete. The active corpus has been re-indexed with the new embedder.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Training failed: {exc}")
 
     st.divider()
 
     st.markdown("### ⚙️ 2. Inference Architecture")
     engine_mode = st.radio(
         "Execution Mode",
-        ["Local Offline Model (Zero API)", "Cloud API (Gemini Fallback)"],
+        ["Local Model (No API)", "Cloud API (Gemini)"],
         index=0,
-        help="Local runs 100% offline on your machine with zero data egress."
+        help="Inference runs on your machine after the model files are available locally. Initial setup may download model weights."
     )
 
-    gemini_key = None
+    gemini_key = ""
+    if engine_mode == "Cloud API (Gemini)":
+        gemini_key = st.text_input(
+            "Gemini API Key (cloud answers and image analysis)",
+            type="password",
+            help="Images and figure-bearing PDF pages will be sent to Gemini during indexing.",
+        )
     local_model = "Qwen/Qwen2.5-1.5B-Instruct"
+    vision_backend = "ollama" if engine_mode == "Local Model (No API)" else "gemini"
+    vision_model = DEFAULT_LOCAL_VISION_MODEL if vision_backend == "ollama" else DEFAULT_VISION_MODEL
 
-    if engine_mode == "Local Offline Model (Zero API)":
+    if engine_mode == "Local Model (No API)":
         local_model = st.selectbox(
             "Local Model Weights",
             [
@@ -313,8 +357,16 @@ with st.sidebar:
             ],
             index=0
         )
+        vision_model = st.text_input(
+            "Local vision model (Ollama)",
+            value=DEFAULT_LOCAL_VISION_MODEL,
+            help="Run `ollama pull qwen3-vl:2b-instruct` once. Ollama must be running locally.",
+        ).strip() or DEFAULT_LOCAL_VISION_MODEL
+        st.caption("Text and visual analysis both run locally. No Gemini key is needed.")
     else:
-        gemini_key = st.text_input("Gemini API Key", type="password")
+        if not gemini_key:
+            st.warning("Enter a Gemini API key before loading or indexing documents in cloud mode.")
+    cloud_config_missing = "Cloud" in engine_mode and not gemini_key
 
     st.divider()
 
@@ -323,13 +375,15 @@ with st.sidebar:
     # One-Click Sample Paper Quick Loader
     sample_pdf_path = "./data/samples/sample_paper.pdf"
     if os.path.exists(sample_pdf_path):
-        if st.button("⚡ Quick Demo: Load Benchmark Sample Paper", help="Instantly index sample_paper.pdf for immediate viva demo", use_container_width=True):
+        if st.button("⚡ Quick Demo: Load Benchmark Sample Paper", help="Index sample_paper.pdf", use_container_width=True, disabled=cloud_config_missing):
             with st.spinner("Indexing benchmark sample paper..."):
                 t_start = time.time()
                 processor = MultiDocumentProcessor(chunk_size=700, chunk_overlap=150)
                 corpus_chunks, doc_registry = processor.process_multiple_files([sample_pdf_path], doc_labels=["sample_paper.pdf"])
+                if not corpus_chunks:
+                    st.error("No extractable text was found in the sample PDF.")
+                    st.stop()
                 engine = HybridSearchEngine(persist_dir="./data/chroma_db")
-                engine.index_corpus(corpus_chunks)
 
                 pipeline_mode = "cloud" if "Cloud" in engine_mode else "local"
                 rag_pipeline = get_cached_pipeline(
@@ -345,41 +399,128 @@ with st.sidebar:
                 st.session_state["doc_loaded"] = True
                 st.session_state["doc_registry"] = doc_registry
                 st.session_state["corpus_chunks"] = corpus_chunks
+                with open(sample_pdf_path, "rb") as sample_file:
+                    sample_pdf_bytes = sample_file.read()
+                if vision_backend == "ollama" or gemini_key:
+                    try:
+                        visual_chunks, visual_pages, visual_errors = analyze_pdf_visuals(
+                            sample_pdf_bytes, "sample_paper.pdf", gemini_key,
+                            global_id_start=len(corpus_chunks),
+                            model_name=vision_model, backend=vision_backend,
+                        )
+                    except Exception as exc:
+                        visual_chunks, visual_pages, visual_errors = [], 0, [str(exc)]
+                else:
+                    visual_chunks, visual_pages, visual_errors = [], 0, []
+                corpus_chunks.extend(visual_chunks)
+                st.session_state["visual_page_count"] = visual_pages
+                st.session_state["visual_image_count"] = 0
+                st.session_state["visual_analysis_errors"] = visual_errors
+                st.session_state["visual_analysis_enabled"] = vision_backend == "ollama" or bool(gemini_key)
+                engine.index_corpus(corpus_chunks)
                 st.session_state["total_chunks"] = len(corpus_chunks)
                 st.session_state["ingestion_time"] = round(time.time() - t_start, 2)
                 st.session_state.messages = []
-                st.success("Sample paper loaded and indexed!")
+                st.success(
+                    f"Sample paper loaded and indexed. Visual PDF pages examined: {visual_pages}."
+                )
                 st.rerun()
 
     uploaded_files = st.file_uploader(
-        "Upload Custom Documents (PDF, DOCX, TXT, MD, CSV)",
-        type=["pdf", "docx", "txt", "md", "csv"],
+        "Upload Documents or Images (PDF, DOCX, TXT, MD, CSV, PNG, JPG, WEBP)",
+        type=["pdf", "docx", "txt", "md", "csv", "png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True
+    )
+    st.caption(
+        "In Local Model mode, Ollama analyzes PDF figures, DOCX images, and image uploads on this computer. "
+        "Cloud mode sends them to Gemini and may use API quota."
     )
 
     if uploaded_files:
-        if st.button("🚀 Ingest & Index Uploaded Documents", type="primary", use_container_width=True):
-            with st.spinner("Extracting multi-format documents, generating embeddings & BM25 indices..."):
+        if st.button("🚀 Ingest & Index Uploaded Documents", type="primary", use_container_width=True, disabled=cloud_config_missing):
+            with st.spinner("Extracting text and automatically analyzing figures/images..."):
                 t_start = time.time()
-                saved_paths = []
-                doc_labels = []
-                for uf in uploaded_files:
-                    suffix = os.path.splitext(uf.name)[1]
-                    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=f"_{uf.name}")
-                    tmp.write(uf.read())
-                    tmp.flush()
-                    saved_paths.append(tmp.name)
-                    doc_labels.append(uf.name)
+                try:
+                    image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
+                    text_documents = [
+                        item for item in uploaded_files
+                        if os.path.splitext(item.name)[1].lower() not in image_extensions
+                    ]
+                    corpus_chunks, doc_registry = process_uploaded_documents(text_documents) if text_documents else ([], {})
+                except Exception as exc:
+                    st.error(f"Could not ingest the uploaded documents: {exc}")
+                    st.stop()
 
-                processor = MultiDocumentProcessor(chunk_size=700, chunk_overlap=150)
-                corpus_chunks, doc_registry = processor.process_multiple_files(saved_paths, doc_labels=doc_labels)
+                visual_page_count = 0
+                visual_image_count = 0
+                visual_errors = []
+                if vision_backend == "ollama" or gemini_key:
+                    next_global_id = len(corpus_chunks)
+                    pdf_names = [name for name, info in doc_registry.items() if info.get("format") == ".PDF"]
+                    pdf_uploads = [item for item in uploaded_files if os.path.splitext(item.name)[1].lower() == ".pdf"]
+                    for name, item in zip(pdf_names, pdf_uploads):
+                        try:
+                            chunks, pages_seen, errors = analyze_pdf_visuals(
+                                item.getvalue(), name, gemini_key, next_global_id,
+                                model_name=vision_model, backend=vision_backend,
+                            )
+                            corpus_chunks.extend(chunks)
+                            next_global_id += len(chunks)
+                            visual_page_count += pages_seen
+                            visual_errors.extend([f"{name} — {error}" for error in errors])
+                        except Exception as exc:
+                            visual_errors.append(f"{name}: {exc}")
 
-                # Promptly delete temporary files
-                for p in saved_paths:
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
+                    docx_names = [name for name, info in doc_registry.items() if info.get("format") == ".DOCX"]
+                    docx_uploads = [item for item in uploaded_files if os.path.splitext(item.name)[1].lower() == ".docx"]
+                    for name, item in zip(docx_names, docx_uploads):
+                        try:
+                            document_context = "\n".join(
+                                chunk["text"] for chunk in corpus_chunks if chunk.get("doc_name") == name
+                            )
+                            chunks, images_seen, errors = analyze_docx_images(
+                                item.getvalue(), name, gemini_key, document_context, next_global_id,
+                                model_name=vision_model, backend=vision_backend,
+                            )
+                            corpus_chunks.extend(chunks)
+                            next_global_id += len(chunks)
+                            visual_image_count += images_seen
+                            visual_errors.extend([f"{name} — {error}" for error in errors])
+                        except Exception as exc:
+                            visual_errors.append(f"{name}: {exc}")
+
+                    image_labels = set(doc_registry)
+                    for item in uploaded_files:
+                        ext = os.path.splitext(item.name)[1].lower()
+                        if ext not in image_extensions:
+                            continue
+                        name = os.path.basename(item.name)
+                        stem, suffix = os.path.splitext(name)
+                        duplicate_number = 2
+                        while name in image_labels:
+                            name = f"{stem} ({duplicate_number}){suffix}"
+                            duplicate_number += 1
+                        image_labels.add(name)
+                        try:
+                            mime_type = {
+                                ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                                ".png": "image/png", ".webp": "image/webp",
+                            }[ext]
+                            corpus_chunks.append(analyze_image_file(
+                                item.getvalue(), name, mime_type, gemini_key, len(corpus_chunks),
+                                model_name=vision_model, backend=vision_backend,
+                            ))
+                            visual_image_count += 1
+                            doc_registry[name] = {
+                                "pages": 1, "total_chars": 0, "format": ext.upper(),
+                                "source_unit": "image", "file_path": name,
+                            }
+                        except Exception as exc:
+                            visual_errors.append(f"{name}: {exc}")
+
+                if not corpus_chunks:
+                    st.error("No readable text or analyzable visual content was found. Start Ollama with the selected vision model, or configure Gemini in Cloud mode.")
+                    st.stop()
 
                 engine = HybridSearchEngine(persist_dir="./data/chroma_db")
                 engine.index_corpus(corpus_chunks)
@@ -398,18 +539,38 @@ with st.sidebar:
                 st.session_state["doc_loaded"] = True
                 st.session_state["doc_registry"] = doc_registry
                 st.session_state["corpus_chunks"] = corpus_chunks
+                st.session_state["visual_page_count"] = visual_page_count
+                st.session_state["visual_image_count"] = visual_image_count
+                st.session_state["visual_analysis_errors"] = visual_errors
+                st.session_state["visual_analysis_enabled"] = vision_backend == "ollama" or bool(gemini_key)
                 st.session_state["total_chunks"] = len(corpus_chunks)
                 st.session_state["ingestion_time"] = round(time.time() - t_start, 2)
                 st.session_state.messages = []
-                st.success(f"Indexed {len(corpus_chunks)} chunks across {len(doc_registry)} documents in {st.session_state['ingestion_time']}s!")
+                st.success(
+                    f"Indexed {len(corpus_chunks)} chunks across {len(doc_registry)} documents "
+                    f"in {st.session_state['ingestion_time']}s. "
+                    f"Visual pages analyzed: {visual_page_count}; standalone/DOCX images analyzed: {visual_image_count}."
+                )
+                if vision_backend == "gemini" and not gemini_key:
+                    st.warning("No Gemini key provided: text was indexed, but images, diagrams, and scanned pages were not visually analyzed.")
+                for error in visual_errors[:8]:
+                    st.warning(f"Some visual content could not be analyzed: {error}")
                 st.rerun()
 
     if st.session_state.get("doc_loaded"):
         st.divider()
         st.markdown("### 📑 Indexed Knowledge Base")
+        st.caption(
+            "Visual descriptions are stored with the text chunks and can be asked about in the regular chat. "
+            "Visual descriptions were generated using the selected vision backend during upload."
+        )
+        if not st.session_state.get("visual_analysis_enabled", False):
+            st.warning("No vision model was used during ingestion, so uploaded pictures, diagrams, and scanned pages were skipped.")
+        for visual_error in st.session_state.get("visual_analysis_errors", [])[:8]:
+            st.warning(f"Visual analysis issue: {visual_error}")
         reg = st.session_state.get("doc_registry", {})
         for fname, d in reg.items():
-            st.markdown(f"• **{fname}** (`{d['pages']}` pages)")
+            st.markdown(f"• **{fname}** (`{d['pages']}` {d.get('source_unit', 'source units')})")
 
         col_st1, col_st2 = st.columns(2)
         with col_st1:
@@ -418,6 +579,9 @@ with st.sidebar:
             st.metric("Ingest Time", f"{st.session_state.get('ingestion_time')}s")
 
         if st.button("🗑️ Reset Corpus", use_container_width=True):
+            active_engine = st.session_state.get("engine")
+            if active_engine is not None:
+                active_engine.reset()
             st.session_state.clear()
             st.rerun()
 
@@ -443,8 +607,8 @@ with tab_chat:
             <h3 style="margin-top:0;">👋 Welcome to ScholarLens AI</h3>
             <p style="color: #cbd5e1; font-size: 1.05rem;">
                 ScholarLens is a final-year capstone document intelligence system featuring 
-                <strong>Dual-Retriever Reciprocal Rank Fusion (Dense Vector + BM25 Okapi)</strong>, 
-                a <strong>Self-Reflective Hallucination Guardrail</strong>, and <strong>Page-Level Citation Lineage</strong>.
+                <strong>Dense and BM25 retrieval with Reciprocal Rank Fusion</strong>,
+                a <strong>heuristic evidence gate</strong>, and source locations for retrieved text.
             </p>
             <p style="color: #94a3b8;">
                 👉 To begin immediately, click <strong>"⚡ Quick Demo: Load Benchmark Sample Paper"</strong> in the sidebar, or upload your own research PDFs.
@@ -459,7 +623,7 @@ with tab_chat:
                 <div class="metric-val" style="color:#38bdf8;">🧠 Hybrid RRF</div>
                 <div class="metric-lbl">Dense + BM25 Fusion (k=60)</div>
                 <p style="font-size:0.85rem; color:#cbd5e1; margin-top:8px;">
-                    Combines semantic understanding with exact lexical matching to eliminate lexical blindness on formulas and acronyms.
+                    Combines semantic and lexical rankings; lexical retrieval can help with exact terms, formulas, and acronyms.
                 </p>
             </div>
             """, unsafe_allow_html=True)
@@ -469,17 +633,17 @@ with tab_chat:
                 <div class="metric-val" style="color:#34d399;">🛡️ Guardrail</div>
                 <div class="metric-lbl">Deterministic Safety Gate</div>
                 <p style="font-size:0.85rem; color:#cbd5e1; margin-top:8px;">
-                    Mathematically filters out-of-domain questions with zero term overlap before the LLM can generate hallucinations.
+                    Applies similarity and keyword checks before generation. This heuristic reduces some unsupported answers but cannot guarantee that every one is blocked.
                 </p>
             </div>
             """, unsafe_allow_html=True)
         with col_p3:
             st.markdown("""
             <div class="metric-card">
-                <div class="metric-val" style="color:#c084fc;">📐 RAGAS Metrics</div>
-                <div class="metric-lbl">Entailment Telemetry</div>
+                <div class="metric-val" style="color:#c084fc;">📐 Similarity Diagnostics</div>
+                <div class="metric-lbl">Heuristic estimates</div>
                 <p style="font-size:0.85rem; color:#cbd5e1; margin-top:8px;">
-                    Computes turn-by-turn Faithfulness, Answer Relevance, Context Precision, and Recall scores.
+                    Computes similarity and retrieval diagnostics. These scores do not verify entailment or citation correctness.
                 </p>
             </div>
             """, unsafe_allow_html=True)
@@ -490,7 +654,7 @@ with tab_chat:
         with filter_col1:
             filter_docs = ["All Documents (Cross-Document Comparative)"] + list(st.session_state.get("doc_registry", {}).keys())
             selected_filter = st.selectbox("Search Target Scope", filter_docs, label_visibility="collapsed")
-            active_doc_filter = None if "All" in selected_filter else selected_filter
+            active_doc_filter = None if selected_filter == filter_docs[0] else selected_filter
         with filter_col2:
             if st.button("🧹 Clear Chat History", use_container_width=True):
                 st.session_state.messages = []
@@ -525,11 +689,13 @@ with tab_chat:
                 st.markdown(msg["content"])
                 if "ragas" in msg and msg["ragas"]:
                     r = msg["ragas"]
+                    support_score = r.get("faithfulness")
+                    support_label = f"{support_score:.1f}%" if isinstance(support_score, (int, float)) else "N/A"
                     st.markdown(f"""
                     <div style="margin-top: 6px;">
-                        <span class="badge-pill badge-faith">🛡️ Faithfulness: {r['faithfulness']}%</span>
-                        <span class="badge-pill badge-relev">🎯 Relevance: {r['answer_relevance']}%</span>
-                        <span class="badge-pill badge-prec">🔍 Context Precision: {r['context_precision']}%</span>
+                        <span class="badge-pill badge-faith">🛡️ Similarity support: {support_label}</span>
+                        <span class="badge-pill badge-relev">🎯 Query similarity: {r['answer_relevance']}%</span>
+                        <span class="badge-pill badge-prec">🔍 Context ranking: {r['context_precision']}%</span>
                     </div>
                     """, unsafe_allow_html=True)
                 if "sources" in msg and msg["sources"]:
@@ -541,7 +707,7 @@ with tab_chat:
                             <div class="source-box">
                                 <div class="source-meta">
                                     <span class="source-pill">📄 {safe_doc}</span>
-                                    <span class="source-pill">Page {src.get('page', 1)}</span>
+                                    <span class="source-pill">{html.escape(str(src.get('source_location', 'Unknown location')))}</span>
                                     <span>RRF: <strong>{src.get('rrf_score', 0):.4f}</strong></span>
                                     <span>Dense Rank: <strong>#{src.get('dense_rank', '-')}</strong></span>
                                     <span>BM25 Rank: <strong>#{src.get('sparse_rank', '-')}</strong></span>
@@ -570,13 +736,34 @@ with tab_chat:
                     ragas = st.session_state["ragas"]
 
                     t0 = time.time()
-                    chunks = engine.hybrid_search(active_query, top_k=4, doc_filter=active_doc_filter)
                     is_comp = any(k in active_query.lower() for k in ["compare", "difference", "versus", "vs"])
-                    answer, used_sources, guardrail_triggered = pipeline.generate_grounded_answer(
+                    if is_comp and active_doc_filter is None:
+                        per_doc_hits = [
+                            engine.hybrid_search(active_query, top_k=2, doc_filter=doc_name)
+                            for doc_name in st.session_state.get("doc_registry", {})
+                        ]
+                        per_doc_hits = [hits for hits in per_doc_hits if hits]
+                        best_per_doc = [hits[0] for hits in per_doc_hits]
+                        best_per_doc.sort(key=lambda hit: hit.get("rrf_score", 0.0), reverse=True)
+                        chunks = best_per_doc + [hit for hits in per_doc_hits for hit in hits[1:]]
+                        chunks = chunks[:max(4, len(best_per_doc))]
+                        if len(best_per_doc) < 2:
+                            is_comp = False
+                            st.info("A comparison needs at least two documents with matching evidence.")
+                    else:
+                        chunks = engine.hybrid_search(active_query, top_k=4, doc_filter=active_doc_filter)
+                        if is_comp and active_doc_filter is not None:
+                            is_comp = False
+                            st.info("The search is scoped to one document, so this answer will use that document only.")
+                    answer, used_sources, guardrail_triggered, confidence = pipeline.generate_grounded_answer(
                         active_query, chunks, is_comparative=is_comp
                     )
                     latency = round(time.time() - t0, 3)
                     ragas_metrics = ragas.evaluate_turn(active_query, answer, used_sources)
+                    audit_result = st.session_state["auditor"].audit(answer, used_sources)
+                    ragas_metrics["faithfulness"] = audit_result["groundedness_score"]
+                    support_score = ragas_metrics["faithfulness"]
+                    support_label = f"{support_score:.1f}%" if isinstance(support_score, (int, float)) else "N/A"
 
                     if guardrail_triggered:
                         st.markdown(f"""
@@ -590,9 +777,9 @@ with tab_chat:
 
                     st.markdown(f"""
                     <div style="margin-top: 8px;">
-                        <span class="badge-pill badge-faith">🛡️ Faithfulness: {ragas_metrics['faithfulness']}%</span>
-                        <span class="badge-pill badge-relev">🎯 Relevance: {ragas_metrics['answer_relevance']}%</span>
-                        <span class="badge-pill badge-prec">🔍 Context Precision: {ragas_metrics['context_precision']}%</span>
+                        <span class="badge-pill badge-faith">🛡️ Similarity support: {support_label}</span>
+                        <span class="badge-pill badge-relev">🎯 Query similarity: {ragas_metrics['answer_relevance']}%</span>
+                        <span class="badge-pill badge-prec">🔍 Context ranking: {ragas_metrics['context_precision']}%</span>
                         <span class="badge-pill badge-lat">⚡ Latency: {latency}s</span>
                     </div>
                     """, unsafe_allow_html=True)
@@ -606,7 +793,7 @@ with tab_chat:
                                 <div class="source-box">
                                     <div class="source-meta">
                                         <span class="source-pill">📄 {safe_doc}</span>
-                                        <span class="source-pill">Page {src.get('page', 1)}</span>
+                                        <span class="source-pill">{html.escape(str(src.get('source_location', 'Unknown location')))}</span>
                                         <span>RRF: <strong>{src.get('rrf_score', 0):.4f}</strong></span>
                                         <span>Dense: <strong>#{src.get('dense_rank', '-')}</strong></span>
                                         <span>BM25: <strong>#{src.get('sparse_rank', '-')}</strong></span>
@@ -628,7 +815,7 @@ with tab_chat:
 # =========================================================
 with tab_evaluation:
     st.markdown("### 📊 Empirical Benchmarks & Real Convergence Telemetry")
-    st.write("All figures and metrics below represent real, measured data derived from the automated evaluation suite (`benchmark.py`) and neural training loop (`train_model.py`).")
+    st.write("The benchmark reports measured retrieval keyword-hit rates and guardrail classification metrics on a small labeled sample. These diagnostics are not general quality estimates.")
 
     # KPI Banner
     if bm_data and "metrics" in bm_data:
@@ -637,8 +824,8 @@ with tab_evaluation:
         with k1:
             st.markdown(f"""
             <div class="metric-card">
-                <div class="metric-val" style="color:#10b981;">{m.get('hybrid_rrf_precision_at_1', 100.0):.1f}%</div>
-                <div class="metric-lbl">Hybrid RRF Precision@1</div>
+                <div class="metric-val" style="color:#10b981;">{m.get('hybrid_keyword_hit_at_1', 0.0):.1f}%</div>
+                <div class="metric-lbl">Hybrid keyword hit @ 1</div>
             </div>
             """, unsafe_allow_html=True)
         with k2:
@@ -651,15 +838,15 @@ with tab_evaluation:
         with k3:
             st.markdown(f"""
             <div class="metric-card">
-                <div class="metric-val" style="color:#a855f7;">{m.get('mean_latency_ms', 1.45):.2f} ms</div>
-                <div class="metric-lbl">Mean Latency</div>
+                <div class="metric-val" style="color:#a855f7;">{m.get('hybrid_mean_latency_ms', 0.0):.2f} ms</div>
+                <div class="metric-lbl">Hybrid mean retrieval latency</div>
             </div>
             """, unsafe_allow_html=True)
         with k4:
             st.markdown(f"""
             <div class="metric-card">
-                <div class="metric-val" style="color:#f59e0b;">{m.get('dense_precision_at_1', 75.0):.1f}%</div>
-                <div class="metric-lbl">Dense Baseline P@1</div>
+                <div class="metric-val" style="color:#f59e0b;">{m.get('dense_keyword_hit_at_1', 0.0):.1f}%</div>
+                <div class="metric-lbl">Dense keyword hit @ 1</div>
             </div>
             """, unsafe_allow_html=True)
 
@@ -671,52 +858,55 @@ with tab_evaluation:
         if st.button("🔄 Re-Run Benchmark & Regulate Figures", use_container_width=True):
             with st.spinner("Executing benchmark suite and generating 300-DPI charts..."):
                 from benchmark import run_benchmark
-                from generate_charts import generate_empirical_ablation_chart, generate_ragas_metrics_chart, generate_latency_chart
+                from generate_charts import generate_empirical_ablation_chart, generate_guardrail_metrics_chart, generate_latency_chart
                 b_res = run_benchmark()
-                generate_empirical_ablation_chart(b_res)
-                generate_ragas_metrics_chart(b_res)
-                generate_latency_chart(b_res)
-                st.success("Benchmark completed! Figures updated.")
+                if b_res:
+                    generate_empirical_ablation_chart(b_res)
+                    generate_guardrail_metrics_chart(b_res)
+                    generate_latency_chart(b_res)
+                    st.success("Benchmark completed. Figures updated.")
+                else:
+                    st.error("Benchmark could not run because its sample document is unavailable.")
                 st.rerun()
 
     # Publication Figures Grid
     col_fig_a, col_fig_b = st.columns(2)
 
     with col_fig_a:
-        st.markdown("#### Figure 1: Retrieval Architecture Ablation")
+        st.markdown("#### Figure 1: Retrieval Keyword Hit Rate")
         p1 = "./reports/figures/fig1_ablation_study.png"
-        if os.path.exists(p1):
+        if bm_data and os.path.exists(p1):
             st.image(Image.open(p1), use_container_width=True)
-            st.caption("**Takeaway:** Hybrid RRF achieves 100% Precision@1 by overcoming pure dense retrieval's lexical blindness on formulaic and acronym queries.")
+            st.caption("Keyword hit rate at rank 1 for this small set of hand-labeled sample queries; it should not be generalized beyond this sample.")
         else:
             st.info("Run `python generate_charts.py` to generate Figure 1.")
 
     with col_fig_b:
         st.markdown("#### Figure 4: Neural Network Training Convergence")
         p4 = "./reports/figures/fig4_training_loss_curve.png"
-        if os.path.exists(p4):
+        if custom_model_exists and os.path.exists(p4):
             st.image(Image.open(p4), use_container_width=True)
-            st.caption("**Takeaway:** Empirical contrastive loss steadily minimizes across 5 epochs using AdamW with warmup.")
+            st.caption("Measured mean batch training loss from the latest custom embedder training run.")
         else:
             st.info("Run `python train_model.py` to generate Figure 4.")
 
     col_fig_c, col_fig_d = st.columns(2)
 
     with col_fig_c:
-        st.markdown("#### Figure 2: Evaluated RAG Metric Breakdown")
-        p2 = "./reports/figures/fig2_ragas_evaluation.png"
-        if os.path.exists(p2):
+        st.markdown("#### Figure 2: Guardrail Classification Metrics")
+        p2 = "./reports/figures/fig2_guardrail_metrics.png"
+        if bm_data and os.path.exists(p2):
             st.image(Image.open(p2), use_container_width=True)
-            st.caption("**Takeaway:** Telemetry confirms 100% faithfulness and zero hallucination across all verified queries.")
+            st.caption("Precision, recall, F1, and accuracy against the benchmark's manually assigned relevant/noise labels.")
         else:
             st.info("Run `python generate_charts.py` to generate Figure 2.")
 
     with col_fig_d:
         st.markdown("#### Figure 3: Execution Latency & Guardrail Profile")
         p3 = "./reports/figures/fig3_latency_pareto.png"
-        if os.path.exists(p3):
+        if bm_data and os.path.exists(p3):
             st.image(Image.open(p3), use_container_width=True)
-            st.caption("**Takeaway:** Real-time retrieval latency averages 1.45 ms; out-of-domain noise queries are rejected within 1.3 ms.")
+            st.caption("Measured dense, BM25, and hybrid search latency for each sample query on this machine.")
         else:
             st.info("Run `python generate_charts.py` to generate Figure 3.")
 
@@ -739,11 +929,11 @@ with tab_inspector:
 
         st.caption(f"Showing {min(len(filtered), 20)} of {len(filtered)} chunks:")
         for idx, ch in enumerate(filtered[:20]):
-            with st.expander(f"Chunk #{idx+1}: {ch.get('doc_name')} (Page {ch.get('page')}) — ID: {ch.get('chunk_id')}"):
+            with st.expander(f"Chunk #{idx+1}: {ch.get('doc_name')} ({ch.get('source_location', 'Unknown location')}) — ID: {ch.get('chunk_id')}"):
                 c_meta1, c_meta2 = st.columns([1, 3])
                 with c_meta1:
                     st.write(f"**Document:** `{ch.get('doc_name')}`")
-                    st.write(f"**Page:** `{ch.get('page')}`")
+                    st.write(f"**Source location:** `{ch.get('source_location', 'Unknown location')}`")
                     st.write(f"**Characters:** `{len(ch.get('text', ''))}`")
                 with c_meta2:
                     st.code(ch.get('text', ''), language="text")
@@ -774,16 +964,13 @@ with tab_thesis:
         Where:
         - $q$ is the query representation, $d^+$ is the positive passage, and $d_j^-$ are in-batch negative passages.
         - $\tau$ is the temperature hyperparameter.
-        - Fine-tuned using **AdamW** with linear warmup over 5 epochs.
+        - Fine-tuned using AdamW; each epoch reports the observed mean batch loss.
         """)
 
     with st.expander("3. Self-Reflective Guardrail Decision Boundary", expanded=False):
-        st.latex(r"\text{Decision}(q) = \begin{cases} \text{ACCEPT}, & \text{if } S_{\text{dense}}(q, c_1) \ge 0.35 \lor S_{\text{bm25}}(q, c_1) \ge 0.50 \lor \mathcal{O}(q, \mathcal{C}) \ge 0.20 \\ \text{REJECT}, & \text{otherwise} \end{cases}")
+        st.latex(r"\text{ACCEPT} \iff S_{\text{dense}} \ge 0.35 \;\lor\; (S_{\text{BM25}} \ge 0.50 \land O > 0) \;\lor\; (O \ge 0.40 \land S_{\text{dense}} \ge 0.15)")
         st.markdown(r"""
-        Where:
-        - $S_{\text{dense}}$ is the cosine similarity between the query embedding and chunk embedding.
-        - $S_{\text{bm25}}$ is the Okapi score on content tokens (excluding stopwords).
-        - $\mathcal{O}(q, \mathcal{C})$ is the proportion of non-stopword query tokens present in the indexed corpus $\mathcal{C}$.
+        The gate evaluates each retrieved chunk independently. A combined dense-match and token-overlap path helps small corpora where raw BM25 scores can be negative. Additional rejection messages diagnose weak matches. This is a heuristic and cannot guarantee zero hallucinations.
         """)
 
     st.divider()
@@ -796,44 +983,31 @@ with tab_thesis:
         **Model Answer:**
         *"Dense embeddings produce cosine similarities bounded in $[-1, 1]$ (or $[0, 1]$), while BM25 Okapi produces unbounded positive real scores that depend on document length and term frequencies. Linearly combining them ($0.7 \times \text{Dense} + 0.3 \times \text{BM25}$) requires fragile score normalization that breaks as corpus distributions shift. 
         
-        Reciprocal Rank Fusion (RRF) operates strictly on the ordinal ranking of candidates rather than their raw scores. By using $1/(k + rank)$, RRF provides scale invariance, penalizes outliers, and consistently outperforms linear fusion across standard TREC and BEIR benchmarks."*
+        Reciprocal Rank Fusion (RRF) uses ordinal rankings rather than combining the raw scores. This avoids choosing a cross-model score scale, though its performance still needs to be measured on the target corpus."*
         """)
 
-    with st.expander("Q2: How does your system guarantee zero hallucination on out-of-domain queries?"):
+    with st.expander("Q2: How does the evidence gate handle weakly supported queries?"):
         st.markdown(r"""
         **Model Answer:**
-        *"We implemented a self-reflective gatekeeper in `src/rag_pipeline.py`. Before invoking the generation model, the gatekeeper inspects the top retrieved chunk across three independent criteria:
-        1. Semantic cosine similarity $\ge 0.35$
-        2. Content-token BM25 score $\ge 0.50$
-        3. Lexical content overlap $\ge 20\%$
-        
-        If an out-of-domain query (e.g. asking about Australian geography when an AI paper is indexed) fails all three thresholds, the query is deterministically intercepted and refused. This prevents the language model from generating ungrounded confabulations."*
+        *"Before generation, `src/rag_pipeline.py` checks dense similarity, BM25 score, and query-token overlap on each retrieved chunk. It accepts a strong dense match, a BM25 match with token overlap, or a combined moderate dense match and at least 40% content-token overlap. These heuristics can reject answerable questions or admit weak evidence; they do not guarantee zero hallucinations."*
         """)
 
-    with st.expander("Q3: What makes this project superior to standard open-source Chat-with-PDF implementations?"):
+    with st.expander("Q3: What are the main design choices in this prototype?"):
         st.markdown("""
         **Model Answer:**
-        *"Standard tutorial implementations have four critical vulnerabilities:
-        1. **Lexical Blindness:** Dense bi-encoders often fail on exact formula names, hyperparameters, or acronyms. ScholarLens integrates content-filtered BM25 to achieve 100% Precision@1 on technical terms.
-        2. **Lack of Evidence Lineage:** Answers only provide general context, whereas ScholarLens tags every chunk with canonical document name and exact page number.
-        3. **Absence of Safety Guardrails:** Most implementations generate answers even on total noise.
-        4. **Zero Model Training:** ScholarLens includes a full contrastive training pipeline (`train_model.py`) that fine-tunes the embedding projection weights for domain adaptation."*
+        *"The prototype combines dense retrieval and BM25 with Reciprocal Rank Fusion, stores source locations with chunks, and gates generation using similarity and lexical heuristics. PDFs retain physical page locations; DOCX, text, and CSV inputs use block, section, and row-group locations. Optional training fine-tunes a sentence-transformer on a small set of example query/passage pairs. The benchmark covers only a small hand-labeled sample."*
         """)
 
     with st.expander("Q4: How does multi-document ingestion avoid temp file leaks in citations?"):
         st.markdown("""
         **Model Answer:**
-        *"In `src/ingestion.py`, we implemented a dedicated document lineage registry that decouples the temporary file path required during extraction from the canonical document label (`doc_label`). All downstream chunks, vector embeddings, and citation cards retain the original filename (e.g. `paper.pdf` instead of `tmpa9b2_paper.pdf`), and temporary disk files are immediately unlinked upon completion."*
+        *"Temporary upload paths are used only while parsing and removed in a `finally` block. Chunks retain the uploaded filename, with a suffix added when names collide. PDFs use physical page numbers; other supported formats use section, block, or row-group locations."*
         """)
 
-    with st.expander("Q5: How are RAGAS metrics computed without external paid APIs?"):
+    with st.expander("Q5: What do the similarity diagnostics measure?"):
         st.markdown("""
         **Model Answer:**
-        *"Rather than depending on proprietary external API calls, `src/ragas_evaluator.py` implements mathematical heuristics inspired by RAGAS principles:
-        - **Faithfulness:** Computed via sentence-level claim decomposition and token overlap with retrieved contexts.
-        - **Answer Relevance:** Computed via semantic cosine similarity between the generated answer and the original question.
-        - **Context Precision:** Evaluates the rank reciprocal position of the most informative chunks.
-        - **Context Recall:** Evaluates the coverage of core reference entities in the retrieved passages."*
+        *"`src/ragas_evaluator.py` provides heuristic diagnostics, not the RAGAS library or human-verified evaluation. It estimates answer/context similarity, query/answer similarity, rank-weighted context similarity, and query-token coverage. Similarity does not prove entailment, factual correctness, or citation validity."*
         """)
 
     with st.expander("Q6: How can this system scale to hundreds of thousands of documents?"):
